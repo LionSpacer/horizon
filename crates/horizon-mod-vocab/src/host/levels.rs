@@ -591,6 +591,16 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn level_seed(&self, level: LevelRef) -> Option<i64>;
     /// Side: server.
+    /// A stable UUID of the level, as `World.getUID` gives (a mod can key its data by it, as
+    /// stasis or portal records do). It is made the first time it is asked, written to the level's
+    /// folder (`dimensions/<namespace>/<path>/uid.dat`, 16 bytes: the most then the least
+    /// significant half, as Bukkit's `uid.dat`) and read from there from then on, so it stays the
+    /// same across restarts and is lost with the level's folder when a runtime level is deleted.
+    /// Two levels never share one. None for a stale handle, on a client, when no world folder is
+    /// open (a world kept in memory), and when the file cannot be read or written.
+    #[access(WorldOnly)]
+    fn level_world_uid(&self, level: LevelRef) -> Option<u128>;
+    /// Side: server.
     /// The difficulty (`Level.getDifficulty`): `peaceful`, `easy`, `normal`
     /// or `hard`, as `/difficulty` names it.
     #[access(WorldOnly)]
@@ -912,7 +922,8 @@ pub trait LevelsBackendMut {
     /// spawn pass on, as `set_spawn_limits` does for all of them, with the same keeping and
     /// refusals. `MobCategory::Misc` has no limit: false, with nothing set.
     #[access(WorldOnly)]
-    fn level_set_spawn_limit(&mut self, level: LevelRef, category: MobCategory, limit: u32) -> bool;
+    fn level_set_spawn_limit(&mut self, level: LevelRef, category: MobCategory, limit: u32)
+    -> bool;
     /// Sets how many ticks pass between one category's natural spawn passes (Paper's
     /// `World#setTicksPerSpawns`), from the next pass on: 1 is every tick, as monsters have it,
     /// and vanilla gives creatures 400. Kept and refused as `set_spawn_limits`. False, with
