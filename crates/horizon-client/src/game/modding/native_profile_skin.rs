@@ -51,12 +51,7 @@ impl Game<'_> {
         {
             return false;
         }
-        // A fake player is a `ServerPlayer` with a profile like any other: the connection a real
-        // player needs is not what this write is about.
-        let Some(i) = self
-            .connected_guest_index(player)
-            .or_else(|| self.fake_guest_index(player))
-        else {
+        let Some(i) = self.connected_guest_index(player) else {
             return false;
         };
         let Some(host) = self.lan.as_mut() else {
@@ -84,14 +79,6 @@ impl Game<'_> {
     fn connected_guest_index(&self, player: PlayerRef) -> Option<usize> {
         let conn = self.online_player_record(player)?.conn;
         self.lan.as_ref()?.hub.guests.connection_index(conn)
-    }
-
-    /// The index of a fake player's record (`Host::fake_player`), for a live handle of this epoch.
-    fn fake_guest_index(&self, player: PlayerRef) -> Option<usize> {
-        (self.native_lifecycle.epoch()? == player.entity().epoch()).then_some(())?;
-        let guests = &self.lan.as_ref()?.hub.guests;
-        let i = guests.identity_index(player.uuid(), player.entity().id())?;
-        guests[i].is_fake().then_some(i)
     }
 
     /// Sends the player to every other player again (`Hub::refresh_player`).

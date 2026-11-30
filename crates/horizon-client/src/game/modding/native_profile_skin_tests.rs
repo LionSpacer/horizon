@@ -90,31 +90,3 @@ fn a_new_skin_is_set_and_the_player_sent_again() {
         assert_eq!(hub.hidden.get(&13), Some(&u8::MAX));
     });
 }
-/// A fake player takes a profile property as a connected one does (a fake player's skin), the limits and
-/// a stale handle still refuse.
-#[test]
-#[ignore = "daily"]
-fn a_fake_player_takes_a_profile_property() {
-    with_guests(|game| {
-        game.next_entity = 100;
-        let level = game.level(game.dim.id()).unwrap();
-        let fake = game.fake_player(level, 1234, "machine").unwrap();
-        assert!(game.player_set_profile_property(fake, "textures", "skin", Some("signed")));
-        assert!(!game.player_set_profile_property(fake, "", "value", None));
-        let hub = &game.lan.as_ref().unwrap().hub;
-        let i = hub.guests.identity_index(1234, fake.entity().id()).unwrap();
-        let overrides = &hub.guests[i].profile_overrides;
-        assert_eq!(overrides.len(), 1);
-        assert_eq!(overrides[0].value, "skin");
-        // A handle of an earlier open of the world names nobody.
-        let entity = fake.entity();
-        let stale = mod_api::__private::game::player_ref(
-            mod_api::EntityRef::new(
-                mod_api::WorldEpoch::new(entity.epoch().get() + 1),
-                entity.id(),
-            ),
-            fake.uuid(),
-        );
-        assert!(!game.player_set_profile_property(stale, "textures", "x", None));
-    });
-}
