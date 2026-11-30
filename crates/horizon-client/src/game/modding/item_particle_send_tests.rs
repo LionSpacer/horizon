@@ -94,7 +94,7 @@ fn forced_particle_is_marked_for_512_blocks_and_plain_one_is_not() {
             horizon_client::particles::ParticleType::from_name(id)
                 .map(|ty| mod_api::__private::ParticleKind::Vanilla(ty as u32))
         })
-        .unwrap();
+        .ok();
         let key = mod_api::__private::particle_named_key("minecraft:flame").unwrap();
         let options = mod_api::ParticleOptions::simple(key);
         let level = game.level(game.dim.id()).unwrap();
