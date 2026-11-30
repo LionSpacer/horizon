@@ -1021,6 +1021,7 @@ impl Game<'_> {
             speed: [speed; 3],
             count: count as i32,
             randomization: 0,
+            force: false,
         });
     }
     /// `FishingHook.tick`.
