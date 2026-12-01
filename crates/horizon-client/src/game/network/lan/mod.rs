@@ -2427,6 +2427,7 @@ impl Game<'_> {
                     (on_ground, has_position, has_rotation),
                 ),
                 HostEvent::Pong { conn, id } => self.announce_player_pong(conn, id),
+                HostEvent::PacketHeard(conn) => self.lan_packet_heard(conn),
                 HostEvent::Input { conn, flags } => {
                     if !mod_api::__private::listened(mod_api::HookId::PlayerInput) {
                         continue;
@@ -2987,6 +2988,7 @@ impl Game<'_> {
         drop(holding);
         self.flush_attachment_sync();
         self.flush_far_terrain();
+        self.rule_outgoing_packets();
         if let Some(host) = self.lan.as_ref() {
             lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
         }
@@ -3014,6 +3016,7 @@ impl Game<'_> {
         let root = self.world_root.clone();
         let in_place = host.hub.config.dimension.clone();
         let levels = host.hub.config.levels;
+        // A bot joins as a brand-new player: no saved file is read for it
         let owner = host.owner.as_mut();
         let Some((known, uuid, name)) = host.hub.update_guest(conn, |g| {
             // PlayerList.loadPlayerData: the owner gets the world's player file,
@@ -4492,8 +4495,8 @@ mod tests {
         let owner = [1, 2, 3, 4];
         let expected = Value::OptUuid(Some(0x00000001000000020000000300000004));
         for kind in ["minecraft:parrot", "minecraft:cat", "minecraft:wolf"] {
-            let mut mob = mob_of(kind)
-                .unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
+            let mut mob =
+                mob_of(kind).unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
             mob.extra.tame = true;
             mob.extra.owner = Some(owner);
             let metadata = |mob: &Mob| {
@@ -6618,7 +6621,11 @@ mod spawn_location_hook_tests {
                 assert_eq!(g.yaw, 90.0);
                 assert_eq!(g.dimension, "minecraft:overworld");
                 let other = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                assert_eq!(other.position, [3.0, 64.0, 5.0], "another guest is not moved");
+                assert_eq!(
+                    other.position,
+                    [3.0, 64.0, 5.0],
+                    "another guest is not moved"
+                );
             });
         });
     }
