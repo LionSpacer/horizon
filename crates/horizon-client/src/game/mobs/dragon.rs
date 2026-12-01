@@ -528,6 +528,9 @@ pub(in crate::game) struct Dragon {
     strafe_request: Option<FightWho>,
     /// `Mob.isNoAi` (`NoAI`): it flaps in place, with no phase or flight.
     pub(super) no_ai: bool,
+    /// Whether `checkWalls` breaks the blocks the body touches (a mod's `dragon_set_destroy_blocks`);
+    /// vanilla has no such switch, so it starts on. Not saved.
+    pub(super) destroy_blocks: bool,
     random: LegacyRandom,
 }
 /// A player in the fight: the window's own player, or a guest by
@@ -741,6 +744,7 @@ impl Dragon {
             nearest_crystal: None,
             strafe_request: None,
             no_ai: false,
+            destroy_blocks: true,
             random: LegacyRandom::new(seed),
         }
     }
