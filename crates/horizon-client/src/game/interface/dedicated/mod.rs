@@ -522,9 +522,11 @@ thread_local! {
 
 /// Runs `f` and returns the lines it logged.
 pub(in crate::game) fn capture_log(f: impl FnOnce()) -> Vec<String> {
-    CAPTURE.set(Some(Vec::new()));
+    // A capture inside another (a mod's console command during a control request) keeps its
+    // own lines and leaves the outer one as it was.
+    let outer = CAPTURE.replace(Some(Vec::new()));
     f();
-    CAPTURE.take().unwrap_or_default()
+    CAPTURE.replace(outer).unwrap_or_default()
 }
 
 /// Main.main up to the server start: arguments, server.properties (stored
@@ -2089,13 +2091,31 @@ impl Game<'_> {
     /// server (permission level 4). The dedicated-only commands are here;
     /// everything else goes to the game's dispatcher.
     fn console_command(&mut self, state: &mut ServerState, line: &str) {
+        let lists = state.lists.clone();
+        self.console_builtin(Some(state), &lists, line, true);
+    }
+
+    /// The console's line as `console_command` runs it, with only the lists a mod can reach.
+    /// With `dispatch` off, a line no dedicated-only command takes is not run and the answer is
+    /// false (a mod's `Commands::run_console_command` hands it to the game's dispatcher itself);
+    /// without `state` the commands that need the tick loop's own state (`horizon-report`,
+    /// `horizon-trace`) answer that they cannot run. True when the line was taken.
+    /// This is `DedicatedServer.handleConsoleInputs` for one line.
+    fn console_builtin(
+        &mut self,
+        state: Option<&mut ServerState>,
+        lists: &Arc<Mutex<Lists>>,
+        line: &str,
+        dispatch: bool,
+    ) -> bool {
         let line = line.strip_prefix('/').unwrap_or(line);
         if !self.console_line_allowed(line) {
-            return;
+            // A mod refused the line: it counts as taken, so nothing else runs it.
+            return true;
         }
         let mut words = line.split_whitespace();
         let Some(command) = words.next() else {
-            return;
+            return false;
         };
         let rest: Vec<&str> = words.collect();
         let lit = |s: &str| Text::literal(s.to_owned());
@@ -2105,22 +2125,29 @@ impl Game<'_> {
                 Ok(()) => log("INFO", "digest-sync done"),
                 Err(e) => log("WARN", &format!("digest-sync: {e}")),
             }
-            return;
+            return true;
         }
         match command {
             "stop" => {
                 self.console_reply(Text::translate("commands.stop.stopping", &[]));
-                state.lists.lock().unwrap().stop = true;
+                lists.lock().unwrap().stop = true;
             }
             // Horizon's own, unlike its tree entry also here without the supervisor, to say why it does nothing.
             "restart" => {
-                let mut lists = state.lists.lock().unwrap();
+                let mut lists = lists.lock().unwrap();
                 let reply = request_restart(supervised(), &mut lists.stop);
                 drop(lists);
                 self.console_reply(reply);
             }
             // Horizon's own, on the console only: a performance report (report.rs).
             "horizon-report" | "horizon-trace" => {
+                let Some(state) = state else {
+                    log(
+                        "INFO",
+                        "horizon-report and horizon-trace run from the console only",
+                    );
+                    return true;
+                };
                 let trace = command == "horizon-trace";
                 let parsed = if trace {
                     report::parse_trace(&rest)
@@ -2191,14 +2218,14 @@ impl Game<'_> {
                 self.console_reply(save_all_reply(saved.is_ok()));
             }
             "save-off" => {
-                if set_auto_save(&state.lists, false) {
+                if set_auto_save(lists, false) {
                     self.console_reply(Text::translate("commands.save.disabled", &[]));
                 } else {
                     self.console_reply(Text::translate("commands.save.alreadyOff", &[]));
                 }
             }
             "save-on" => {
-                if set_auto_save(&state.lists, true) {
+                if set_auto_save(lists, true) {
                     self.console_reply(Text::translate("commands.save.enabled", &[]));
                 } else {
                     self.console_reply(Text::translate("commands.save.alreadyOn", &[]));
@@ -2240,17 +2267,17 @@ impl Game<'_> {
             }
             "op" | "deop" if !rest.is_empty() => {
                 let Some(user) = self.resolve(rest[0]) else {
-                    return;
+                    return true;
                 };
-                let level = state.op_level;
-                let known = state.lists.lock().unwrap().ops.contains(&user);
+                let level = lists.lock().unwrap().op_level;
+                let known = lists.lock().unwrap().ops.contains(&user);
                 let canceled = if command == "op" {
-                    !known && self.permission_change(&state.lists, &user, level)
+                    !known && self.permission_change(lists, &user, level)
                 } else {
-                    known && self.permission_change(&state.lists, &user, 0)
+                    known && self.permission_change(lists, &user, 0)
                 };
                 let changed = !canceled && {
-                    let mut l = state.lists.lock().unwrap();
+                    let mut l = lists.lock().unwrap();
                     if command == "op" {
                         if l.ops.contains(&user) {
                             false
@@ -2272,14 +2299,14 @@ impl Game<'_> {
                     _ => "commands.deop.failed",
                 };
                 self.console_reply(Text::translate(key, &[lit(&user.name)]));
-                let lists = state.lists.clone();
+                let lists = lists.clone();
                 self.sync_ops(&lists);
                 // DeOpCommands.deopPlayers.
                 if command == "deop" && changed {
                     self.kick_unlisted_players(&lists);
                 }
             }
-            "whitelist" => self.console_whitelist(state, &rest),
+            "whitelist" => self.console_whitelist(lists, &rest),
             // The chat filter's (game/interface/chat_filter.rs), on servers that filter.
             command
                 if super::chat_filter::MUTE_COMMANDS.contains(&command)
@@ -2307,10 +2334,10 @@ impl Game<'_> {
             }
             "ban" if !rest.is_empty() => {
                 let Some(user) = self.resolve(rest[0]) else {
-                    return;
+                    return true;
                 };
                 let reason = (rest.len() > 1).then(|| rest[1..].join(" "));
-                let added = state.lists.lock().unwrap().ban(&user, reason.clone());
+                let added = lists.lock().unwrap().ban(&user, reason.clone());
                 if added {
                     self.console_reply(Text::translate(
                         "commands.ban.success",
@@ -2337,13 +2364,13 @@ impl Game<'_> {
                 let ip = self.ban_ip_target(target);
                 let Some(ip) = ip else {
                     self.console_reply(Text::translate("commands.banip.invalid", &[]));
-                    return;
+                    return true;
                 };
                 let reason = (rest.len() > 1).then(|| rest[1..].join(" "));
-                let added = state.lists.lock().unwrap().ban_ip(&ip, reason.clone());
+                let added = lists.lock().unwrap().ban_ip(&ip, reason.clone());
                 if !added {
                     self.console_reply(Text::translate("commands.banip.failed", &[]));
-                    return;
+                    return true;
                 }
                 self.console_reply(Text::translate(
                     "commands.banip.success",
@@ -2380,9 +2407,9 @@ impl Game<'_> {
             }
             "pardon" if !rest.is_empty() => {
                 let Some(user) = self.resolve(rest[0]) else {
-                    return;
+                    return true;
                 };
-                let removed = state.lists.lock().unwrap().bans.remove(&user);
+                let removed = lists.lock().unwrap().bans.remove(&user);
                 let key = if removed {
                     "commands.pardon.success"
                 } else {
@@ -2394,9 +2421,9 @@ impl Game<'_> {
                 let ip = rest[0].to_owned();
                 if ip.parse::<std::net::IpAddr>().is_err() {
                     self.console_reply(Text::translate("commands.pardonip.invalid", &[]));
-                    return;
+                    return true;
                 }
-                let removed = state.lists.lock().unwrap().ip_bans.remove(&ip);
+                let removed = lists.lock().unwrap().ip_bans.remove(&ip);
                 let key = if removed {
                     "commands.pardonip.success"
                 } else {
@@ -2405,7 +2432,7 @@ impl Game<'_> {
                 self.console_reply(Text::translate(key, &[lit(&ip)]));
             }
             "banlist" => {
-                let l = state.lists.lock().unwrap();
+                let l = lists.lock().unwrap();
                 let mut lines = Vec::new();
                 let which = rest.first().copied().unwrap_or("");
                 if which != "ips" {
@@ -2449,7 +2476,7 @@ impl Game<'_> {
             "kick" if !rest.is_empty() => {
                 let Some(user) = self.online_player(rest[0]) else {
                     self.console_reply(Text::translate("argument.entity.notfound.player", &[]));
-                    return;
+                    return true;
                 };
                 let reason = if rest.len() > 1 {
                     Tag::String(JavaString::from(rest[1..].join(" ").as_str()))
@@ -2479,7 +2506,7 @@ impl Game<'_> {
                         for text in replies {
                             self.console_reply(text);
                         }
-                        return;
+                        return true;
                     }
                 };
                 // An RCON client's `say` is `[Rcon] message`, and its reply stays empty: the line is
@@ -2494,6 +2521,7 @@ impl Game<'_> {
                     h.hub.say(name, &message);
                 }
             }
+            _ if !dispatch => return false,
             _ => {
                 // The game's dispatcher, captured for the console.
                 self.chat_capture = Some(Vec::new());
@@ -2515,6 +2543,29 @@ impl Game<'_> {
                 }
             }
         }
+        true
+    }
+
+    /// `Commands::run_console_command`'s first half: `line` (no slash) as the dedicated console
+    /// runs a command only it knows (`stop`, `op`, `whitelist`, `ban`, `kick`, `save-all`...),
+    /// with the lines it answered, as plain text. None when `line` is not one of those, or no
+    /// dedicated server is open: the game's dispatcher is then the caller's to ask. The
+    /// operators are not told of what it did (`broadcast-console-to-ops` is not the mod's).
+    pub(in crate::game) fn console_builtin_for_mod(&mut self, line: &str) -> Option<Vec<String>> {
+        let lists = self.server_lists.clone()?;
+        let outer = self.console_broadcast.replace(false);
+        let mut taken = false;
+        let lines = capture_log(|| taken = self.console_builtin(None, &lists, line, false));
+        self.console_broadcast = outer;
+        taken.then(|| {
+            lines
+                .into_iter()
+                .map(|l| {
+                    l.strip_prefix("System chat: ")
+                        .map_or(l.clone(), str::to_owned)
+                })
+                .collect()
+        })
     }
 
     /// The message of a console `say` line as `SayCommand` takes it: the line is parsed as the
@@ -2526,10 +2577,12 @@ impl Game<'_> {
             let parse = dispatcher.parse(line, &g.ui.registries);
             match parse.executable() {
                 Ok((ctx, _)) => match ctx.get("message") {
-                    Some(horizon_client::command::Arg::Str(s)) => {
-                        Ok(g.expand_selectors(s).plain())
-                    }
-                    _ => Ok(line.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")),
+                    Some(horizon_client::command::Arg::Str(s)) => Ok(g.expand_selectors(s).plain()),
+                    _ => Ok(line
+                        .split_whitespace()
+                        .skip(1)
+                        .collect::<Vec<_>>()
+                        .join(" ")),
                 },
                 Err(e) => {
                     g.chat_capture = Some(Vec::new());
@@ -2540,12 +2593,12 @@ impl Game<'_> {
         })
     }
 
-    fn console_whitelist(&mut self, state: &mut ServerState, rest: &[&str]) {
+    fn console_whitelist(&mut self, lists: &Arc<Mutex<Lists>>, rest: &[&str]) {
         let lit = |s: &str| Text::literal(s.to_owned());
         match rest {
             ["on"] | ["off"] => {
                 let on = rest[0] == "on";
-                let l = state.lists.lock().unwrap();
+                let l = lists.lock().unwrap();
                 let turned_on = on && !l.use_whitelist;
                 let key = match (on, l.use_whitelist) {
                     (true, true) => "commands.whitelist.alreadyOn",
@@ -2554,16 +2607,15 @@ impl Game<'_> {
                     (false, true) => "commands.whitelist.disabled",
                 };
                 drop(l);
-                self.set_using_whitelist(&state.lists, on);
+                self.set_using_whitelist(lists, on);
                 self.console_reply(Text::translate(key, &[]));
                 if turned_on {
-                    let lists = state.lists.clone();
+                    let lists = lists.clone();
                     self.kick_unlisted_players(&lists);
                 }
             }
             ["list"] => {
-                let names: Vec<String> = state
-                    .lists
+                let names: Vec<String> = lists
                     .lock()
                     .unwrap()
                     .white
@@ -2581,16 +2633,16 @@ impl Game<'_> {
                 }
             }
             ["reload"] => {
-                let _ = state.lists.lock().unwrap().white.load();
+                let _ = lists.lock().unwrap().white.load();
                 self.console_reply(Text::translate("commands.whitelist.reloaded", &[]));
-                let lists = state.lists.clone();
+                let lists = lists.clone();
                 self.kick_unlisted_players(&lists);
             }
             ["add", name] | ["remove", name] => {
                 let Some(user) = self.resolve(name) else {
                     return;
                 };
-                let mut l = state.lists.lock().unwrap();
+                let mut l = lists.lock().unwrap();
                 let (ok, key) = if rest[0] == "add" {
                     if l.white.contains(&user) {
                         (false, "commands.whitelist.add.failed")
@@ -2611,7 +2663,7 @@ impl Game<'_> {
                 };
                 self.console_reply(Text::translate(key, &args));
                 if ok && rest[0] == "remove" {
-                    let lists = state.lists.clone();
+                    let lists = lists.clone();
                     self.kick_unlisted_players(&lists);
                 }
             }
@@ -3090,6 +3142,19 @@ mod tests {
             reply.translation_key(),
             Some("horizon.commands.restart.restarting")
         );
+    }
+
+    /// A capture inside another keeps its own lines and leaves the outer one as it was.
+    #[test]
+    fn a_nested_log_capture_leaves_the_outer_one_unchanged() {
+        let mut inner = Vec::new();
+        let outer = capture_log(|| {
+            log("INFO", "outer before");
+            inner = capture_log(|| log("INFO", "inner"));
+            log("INFO", "outer after");
+        });
+        assert_eq!(inner, ["inner"]);
+        assert_eq!(outer, ["outer before", "outer after"]);
     }
 
     /// A console line runs in the overworld even after a server tick left the nether in place.
@@ -3667,7 +3732,12 @@ mod console_source_tests {
             .unwrap();
         assert_eq!(game.console_say_message("say hello"), Ok("hello".to_owned()));
         assert_eq!(
-            game.console_say_message("say hello @s").map(|m| m.trim_end().to_owned()),
+            game.console_say_message("say hello"),
+            Ok("hello".to_owned())
+        );
+        assert_eq!(
+            game.console_say_message("say hello @s")
+                .map(|m| m.trim_end().to_owned()),
             Ok("hello".to_owned())
         );
         let (ok, _) = console(&mut game, "summon pig 0 80 0 {NoAI:1b}");
