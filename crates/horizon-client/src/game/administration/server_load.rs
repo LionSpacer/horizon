@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 /// Ticks per sample (one second at 20 TPS).
 const SAMPLE_TICKS: u32 = 20;
-/// The rate windows, in samples: 1, 5 and 15 minutes.
-const RATE_WINDOWS: [usize; 3] = [60, 300, 900];
+/// The rate windows, in seconds of real time: 1, 5 and 15 minutes.
+const RATE_WINDOWS: [f64; 3] = [60.0, 300.0, 900.0];
 /// The tick-time windows, in ticks: 5 s, 10 s and 1 min.
 const TIME_WINDOWS: [usize; 3] = [100, 200, 1200];
 
@@ -21,8 +21,8 @@ const TIME_WINDOWS: [usize; 3] = [100, 200, 1200];
 struct Load {
     /// The last ticks' durations, newest last (at most the largest time window).
     ticks: VecDeque<Duration>,
-    /// The rate of each closed sample, newest last (at most the largest rate window).
-    rates: VecDeque<f64>,
+    /// Each closed sample (its end, its ticks, its seconds), newest last, as far back as the largest window.
+    rates: VecDeque<(Instant, u32, f64)>,
     in_sample: u32,
     sample_start: Option<Instant>,
     cpu: Option<Cpu>,
@@ -67,8 +67,8 @@ pub(in crate::game) fn record(took: Duration) {
         }
         let secs = now.duration_since(start).as_secs_f64();
         if secs > 0.0 {
-            load.rates.push_back(f64::from(load.in_sample) / secs);
-            if load.rates.len() > RATE_WINDOWS[2] {
+            load.rates.push_back((now, load.in_sample, secs));
+            while load.rates.front().is_some_and(|(end, _, _)| now.duration_since(*end).as_secs_f64() > RATE_WINDOWS[2]) {
                 load.rates.pop_front();
             }
         }
@@ -83,10 +83,21 @@ pub(in crate::game) fn record(took: Duration) {
     });
 }
 
-/// The average rate over each window of [`RATE_WINDOWS`] (fewer samples while the server is young;
-/// 20 before the first).
+/// The rate over each window of [`RATE_WINDOWS`]: the ticks of the samples that ended in it over their
+/// real time, so a tick that stalled for seconds weighs its seconds (an average of per-sample rates
+/// counted it as one sample and showed about 20). 20 before the first sample.
 pub(super) fn rates() -> [f64; 3] {
-    with(|load| RATE_WINDOWS.map(|n| average(load.rates.iter().rev().take(n).copied()).unwrap_or(20.0)))
+    with(|load| window_rates(&load.rates, Instant::now()))
+}
+
+fn window_rates(samples: &VecDeque<(Instant, u32, f64)>, now: Instant) -> [f64; 3] {
+    RATE_WINDOWS.map(|window| {
+        let (ticks, secs) = samples
+            .iter()
+            .filter(|(end, _, _)| now.duration_since(*end).as_secs_f64() <= window)
+            .fold((0u64, 0.0f64), |(t, s), (_, n, secs)| (t + u64::from(*n), s + secs));
+        if secs > 0.0 { ticks as f64 / secs } else { 20.0 }
+    })
 }
 
 /// (average, min, max) tick time in milliseconds over each window of [`TIME_WINDOWS`].
@@ -204,6 +215,19 @@ pub(super) fn memory() -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_sample_weighs_its_seconds() {
+        let now = Instant::now();
+        let mut samples = VecDeque::new();
+        // 40 normal seconds, then 20 ticks that took 20 s (one tick stalled for about 19 s).
+        for i in 0..40u64 {
+            samples.push_back((now - Duration::from_secs(60 - i), 20, 1.0));
+        }
+        samples.push_back((now, 20, 20.0));
+        let [one, _, _] = window_rates(&samples, now);
+        assert!((one - 820.0 / 60.0).abs() < 0.01, "{one}");
+    }
 
     #[test]
     fn proc_stat_gives_the_machine_and_each_core_with_idle_and_iowait_not_busy() {
