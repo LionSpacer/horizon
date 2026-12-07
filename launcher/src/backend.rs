@@ -15,9 +15,9 @@ pub const REPO: &str = "horizon-rust/horizon";
 
 /// Where a crash is reported.
 pub fn issues_url() -> String {
-    format!("https://github.com/{REPO}/issues")
+    horizon_addresses::ISSUES.to_owned()
 }
-pub const README_URL: &str = "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
+pub const README_URL: &str = horizon_addresses::LAUNCHER_README;
 /// The players' page on connecting an AI agent (the website's docs/agents.md).
 pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
 /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
@@ -1395,8 +1395,8 @@ pub use developer_play::client_as;
 
 /// Downloads `release`'s archive for this platform, checks it against `sha256` (its signed
 /// checksum), and unpacks it as the installed version `tag`.
-mod installation;
-pub(crate) use installation::install_as;
+pub(crate) mod installation;
+pub(crate) use installation::{install_as, version_lock, version_lock_in};
 
 /// Removes `tag` unless an instance or program uses it, or a native build takes its resources.
 /// A build that predates runtime leases takes none, so no lease can ever prove its
@@ -1834,6 +1834,10 @@ fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
         if !resources_compatible(&source, &target, &manifest) {
             continue;
         }
+        // Copied while no install swaps `other`'s folder (`version_lock`); skipped while one does.
+        let Some(_copying) = installation::try_version_lock_in(versions, &other) else {
+            continue;
+        };
         // Copied beside it and renamed when complete: an interrupted copy is never "prepared".
         // The name is this call's own, as the window's start and an install can both copy.
         static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -4711,7 +4715,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    /// [#18393](https://github.com/horizon-rust/horizon/issues/18393): a client from before the
+    /// [#18393](https://gitlab.com/horizon-rust/horizon/-/issues/18393): a client from before the
     /// capability marker takes no runtime lease and never can, so nothing but the process check
     /// can prove its folder unused — and a shared cache, which any installed build reads without
     /// a lease, stays refused.
@@ -4766,7 +4770,7 @@ mod tests {
         assert_eq!(installed_in(&versions), ["v0.2.0"]);
     }
 
-    /// [#18393](https://github.com/horizon-rust/horizon/issues/18393): the proof is the check that
+    /// [#18393](https://gitlab.com/horizon-rust/horizon/-/issues/18393): the proof is the check that
     /// nothing runs from the version, so a version somebody still runs is refused whole — the
     /// completion marker stays and the folder stays listed — and the same call removes it once
     /// that program is gone.
@@ -4825,7 +4829,7 @@ mod tests {
         assert_eq!(installed_in(&versions), ["v0.2.0"]);
     }
 
-    /// [#18393](https://github.com/horizon-rust/horizon/issues/18393): the dependency veto belongs
+    /// [#18393](https://gitlab.com/horizon-rust/horizon/-/issues/18393): the dependency veto belongs
     /// to the one removal path, so an automatic cleanup stops at a base an installed native build
     /// takes its resources from as well — not only a removal a player asks for.
     #[test]
@@ -4905,7 +4909,7 @@ mod tests {
         );
     }
 
-    /// [#5189](https://github.com/horizon-rust/horizon/issues/5189): MinGW-w64's tools can't
+    /// [#5189](https://gitlab.com/horizon-rust/horizon/-/issues/5189): MinGW-w64's tools can't
     /// read a non-ASCII path, so the build root is the data folder's resolved ASCII spelling —
     /// which a link's target or a short (8.3) name already is.
     #[test]
@@ -4936,7 +4940,7 @@ mod tests {
         }
     }
 
-    /// [#6009](https://github.com/horizon-rust/horizon/issues/6009): with a Cyrillic user name the
+    /// [#6009](https://gitlab.com/horizon-rust/horizon/-/issues/6009): with a Cyrillic user name the
     /// build folder is a real ASCII folder of ProgramData's (not a short name of the data folder,
     /// which rustc resolves back to the Cyrillic one), its own for each data folder.
     #[test]
@@ -7403,6 +7407,10 @@ pub fn {f}("
             "written for v2026.10.13",
         );
         release("v2026.10.13.1", "26.3");
+        // Not while an install swaps the folder it would copy from.
+        let swapping = version_lock_in(&versions, "v2026.10.13", true).unwrap();
+        assert_eq!(reuse_prepared(&versions, "v2026.10.13.1"), None);
+        drop(swapping);
         assert_eq!(
             reuse_prepared(&versions, "v2026.10.13.1"),
             Some("v2026.10.13".into())

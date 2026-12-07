@@ -235,7 +235,8 @@ unjoinable world for `hidden`, and no server list for `nickname`.
 
 Changing what the server list shows (a MOTD with colours or a random line, an icon, fake counts, a hidden player list):
 the `server_list_ping` hook is heard once for each status request, on the game thread, before the answer goes out.
-`protocol` and `virtual_host` (the host the client typed, without its port) are read-only; `motd` (`Text`),
+`protocol`, `virtual_host` (the host the client typed, without its port) and `address` (the client's IP, empty for an
+integrated server's own player) are read-only; `motd` (`Text`),
 `favicon` (`Option<Vec<u8>>`, PNG bytes), `online`, `max_players`, `sample` (`Vec<(String, u128)>`, a name and the UUID
 the list shows) and `hide_players` start as vanilla's answer. `hide_players` leaves out the whole players part;
 `cancel` closes the connection without an answer. At most 64 sample entries are kept, and an icon that is not a PNG
@@ -243,6 +244,22 @@ is dropped. An answer longer than a client reads (32767 characters) is replaced 
 the mods do not finish within half a second. With no listener the request is not put to the game thread at all.
 The legacy ping of pre-1.7 clients is not asked.
 `host.player_last_played(uuid)` answers when a player, on or off, last played (`Option<i64>`, milliseconds since the Unix epoch). A player who is on reads the current time. A player who is off reads when their player file was last saved, which is their leaving, or a periodic save of a player who has since gone. `None` means the server has no file for that UUID, so the player never joined, and also that no world is open. For a player who is not on, `player_last_played(uuid).is_some()` is Paper's `hasPlayedBefore`.
+
+## Turning bots away
+
+Two hooks hear a connection before the server has spent anything on it. Both run off the game thread and have no
+`Host`, so keep what they need in your mod behind a `Mutex` or atomics, answer quickly, and log or act on the world
+later from `server_tick`.
+
+`connection_accepted` hears every socket the listener accepts, with its IP `address`, before a byte is read: status
+pings, the legacy ping, logins and sockets past the connection limit. `Flow::Cancel` closes it with no reply. It runs on
+the listener's thread, so while it runs no other connection is accepted.
+
+`player_login_start` hears a login's `address`, `name`, `protocol` and `host` before encryption and the Mojang lookup.
+`Flow::Cancel` disconnects the client with `reason`, or a plain "Disconnected". The name is only what the client claims;
+`player_login` hears the authenticated one later.
+
+Behind a proxy, `address` in all three hooks (these and `server_list_ping`) is the proxy's.
 
 ## Resource packs
 
@@ -350,8 +367,8 @@ return `false` for a stale handle, a client, or a value the rule refuses.
 On a server, `host.tick_times()` returns the last 100 tick durations in
 nanoseconds (the tick numbered `n` at index `n % 100`; `tick_stats()` has the
 average). `host.server_view_distance()` and `host.server_simulation_distance()`
-read the distances in chunks; `host.server_set_view_distance(d)` and
-`host.server_set_simulation_distance(d)` change them live for 2 to 32 on a
+read the distances in chunks; `host.server_set_view_distance(d)` (2 to 32) and
+`host.server_set_simulation_distance(d)` (0 to 32) change them live on a
 dedicated server and return `false` otherwise. `server.properties` is not
 written.
 
@@ -391,6 +408,7 @@ sets how many players may be on. Server only.
 | `host.log_file()` | The `latest.log` this run writes, absolute: the server's own on a dedicated server (`logs/` beside `server.properties`). `None` where the run logs to the terminal only: another game holds that folder, or the file could not be opened. Read-only for the mod, and no lines are copied: listen to `console_line` for those. Not on wasm (a wasm mod has no file system). |
 | `host.commands().command_info(label)` | Paper's `Server.getCommandMap().getCommand(label)`: the command the label names (a leading slash dropped), as a `CommandInfo` with `name`, `aliases` (vanilla's roots that redirect to it), `usages`, `level` (the lowest a mod's usages ask, or vanilla's permission) and `vanilla`. A native mod's registered usages are looked up first, then vanilla's root, with an alias resolved (`tp` gives `teleport`). `None` when neither has it. Reads only. Horizon has no permission nodes, so the level is the answer; the owning mod is not reported. |
 | `host.commands().command_names()` | The root names of every command the server answers, native mods' and vanilla's (aliases included), sorted, each once. Empty without a server world. |
+| `host.commands().detach_reply()` / `host.commands().reply_later(handle, line)` | A reply a command gives after it returned, as a plugin keeps the `CommandSender` and writes to it from a task. Inside a `run_mod_command` listener `detach_reply` keeps the command's source and returns a `CommandReplyHandle` (`None` anywhere else, and for a player's command with no acting player); the handle is `Copy`, one handle may answer many times, and the 64 newest of a session are kept. `reply_later` tells that source the `Text` as `feedback` would have: the console's line goes to the server log (one log line per text line, control characters turned into spaces, each cut at 4096 bytes), a player's goes to their chat (not while `send_command_feedback` is off), a command block's or minecart's to its last output. A silenced source and a command block that is gone take the line and drop it, as vanilla's do. Refuses with `CommandReplyRefusal::Unknown` (a handle the game did not give out, or let go), `SourceGone` (the player left) or `BadText` (deeper than 512 component nodes), delivering nothing. RCON's reply has been sent when the command returned, so a delayed answer to an RCON source goes to the log as the console's. |
 | `host.server_max_players()` / `host.server_set_max_players(n)` | Paper's `Server.getMaxPlayers` and `setMaxPlayers`: the limit logins are refused beyond and the server list shows, live. The read is `None` where no server is open to players, its one reason. The write takes effect from the next login and ping, changes players already on nothing, and does not write `server.properties` (a restart goes back to it, as Paper's does; the management protocol's `max_players` setting does write it). Zero is taken. Refuses, changing nothing, with `PlayerLimitRefusal::NotOpen` or `TooHigh { maximum }` for a limit above `i32::MAX`, vanilla's `int`. |
 | `host.server_ban_list(kind)` | Paper's `Bukkit.getBanList(BanList.Type)` and `getEntries`: the entries of the name bans (`BanListKind::Players`, `banned-players.json`) or the address bans (`BanListKind::Ips`, `banned-ips.json`), as the files hold them, each with its `created`, `source`, `expires` (none for a ban that does not end) and `reason`. Read only, live. An expired ban stays listed until the server checks it. Empty on a client, an integrated server and where no server list is loaded. |
 | `ban_changed` hook | An entry was added to or removed from the name or address ban list, whatever changed it (`/ban`, `/pardon`, `/ban-ip`, `/pardon-ip`, the management protocol, the chat filter, the anticheat): the list (`BanListKind`), `added` and the entry as `server_ban_list` reports it. A `clear` says one removal per entry. Heard at the start of the next server tick, in the order made; a change before the first tick a mod listens is not heard. At most 4096 wait between two ticks, the oldest dropped with no notice. Paper fires no event for it. |
@@ -490,3 +508,16 @@ reads. `host.set_offline_player_data(uuid, data)` replaces that file whole, the 
 `OfflinePlayerDataRefusal::Online` while the player is connected: change a connected player through the player writes
 (their inventory, ender chest and hands), since their file is written again when they leave. A client or a remote world
 gets `NoServer`, and a file that cannot be written gets `Write`; nothing is changed by a refusal.
+`host.create_offline_player_data(uuid, name)` writes a fresh file for a UUID that never joined, so the writes above have
+something to edit: empty inventory and ender chest, full health and food, the world's default game mode, the Overworld at
+the world spawn and `bukkit.lastKnownName` set to `name`. It refuses with `OfflinePlayerDataRefusal::Exists` when a file
+(or its backup) is already there, and otherwise like `set_offline_player_data`.
+
+`host.translate("death.attack.lava")` gives the language template the server
+has for a key, placeholders left in (`None` for an unknown key). A dedicated
+server reads `en_us` plus any resource pack on top, so every player gets the
+same text. `text.render(host)` flattens a `Text` to plain text through it, with
+`%s`, `%1$s` and `%%` filled from the arguments; an unknown key falls back to
+the component's `fallback`, then to the key. Styles are dropped, and a score,
+NBT value or inline object renders as nothing. Use it to log a death or
+advancement message as text without bundling any game file.
