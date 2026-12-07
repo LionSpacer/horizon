@@ -55,8 +55,9 @@ impl Game<'_> {
     }
 
     /// `Commands::run_console_command`: `native_run_command_with_output`, and first the
-    /// dedicated console's own commands (`stop`, `op`, `ban`, `whitelist`...) as the console
-    /// answers them. Their `success` is that the console took the line: they have no result
+    /// dedicated console's own commands (the ones the game's dispatcher does not have:
+    /// `restart`, `horizon-report`, `horizon-trace`, `say` with its console wording...) as the
+    /// console answers them. Their `success` is that the console took the line: they have no result
     /// but their feedback.
     pub(super) fn native_run_console_command(&mut self, line: &str) -> CommandResult {
         let trimmed = line.trim();

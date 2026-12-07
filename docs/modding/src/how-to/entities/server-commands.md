@@ -292,7 +292,7 @@ of the parser's context, which would echo what was typed. Chat and player comman
 cancels the event keeps the text out of the log; what the mod itself logs or replies is its own.
 
 `host.commands().run_console_command(line)` runs a line as the dedicated console does, including its own
-commands (`stop`, `op`, `ban`, `whitelist`...), and returns the feedback as `run_command_with_output` does.
+commands (`restart`, `say`, `ban-ip`, the tempban and mute commands...), and returns the feedback as `run_command_with_output` does.
 
 ## Custom selector tokens
 

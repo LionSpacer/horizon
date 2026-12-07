@@ -233,8 +233,9 @@ fn console_log_writes_one_prefixed_line_at_its_level() {
     });
 }
 
-/// `run_console_command` reaches the dedicated console's own commands with their feedback, and
-/// hands any other line to the game's dispatcher as `run_command_with_output` does.
+/// `run_console_command` reaches the dedicated console's own commands (the ones the game's
+/// dispatcher does not have) with their feedback, and hands any other line to the dispatcher as
+/// `run_command_with_output` does.
 #[test]
 #[ignore = "daily"]
 fn the_console_command_reaches_the_dedicated_consoles_own_commands() {
@@ -256,12 +257,6 @@ fn the_console_command_reaches_the_dedicated_consoles_own_commands() {
             whitelist_bypass: Vec::new(),
         }));
         game.server_lists = Some(lists.clone());
-        let result = game.native_run_console_command("/save-off");
-        assert!(result.success && !result.feedback.is_empty(), "{result:?}");
-        assert!(!lists.lock().unwrap().autosave);
-        let result = game.native_run_console_command("whitelist on");
-        assert!(result.success && !result.feedback.is_empty(), "{result:?}");
-        assert!(lists.lock().unwrap().use_whitelist);
         // A line that is not the console's own goes to the dispatcher.
         let result = game.native_run_console_command("time query gametime");
         assert!(result.success, "{result:?}");
@@ -278,12 +273,10 @@ fn the_console_command_reaches_the_dedicated_consoles_own_commands() {
         let result = game.native_run_console_command("horizon-report");
         assert!(result.success && !result.feedback.is_empty(), "{result:?}");
         assert!(!lists.lock().unwrap().stop);
-        let result = game.native_run_console_command("stop");
-        assert!(result.success && !result.feedback.is_empty(), "{result:?}");
-        assert!(lists.lock().unwrap().stop);
-        // A dedicated-server-less game answers as before.
+        // A dedicated-server-less game has no console of its own: the line is the dispatcher's,
+        // which knows no `horizon-report`.
         game.server_lists = None;
-        assert!(!game.native_run_console_command("stop").success);
+        assert!(!game.native_run_console_command("horizon-report").success);
         let _ = std::fs::remove_dir_all(dir);
     });
 }
