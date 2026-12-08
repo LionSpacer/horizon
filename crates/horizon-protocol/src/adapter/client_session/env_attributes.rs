@@ -171,7 +171,7 @@ pub(super) fn registry_data(version: ServerVersion, payload: &[u8]) -> Result<Op
             changed |= if before_attributes && registry == BIOMES {
                 old_effects(data)
             } else if before_attributes {
-                old_dimension_type(data)
+                old_dimension_type(version, data)
             } else {
                 rewrite(version, data, field)
             };
@@ -302,8 +302,10 @@ fn flag(data: &Tag, name: &str, default: bool) -> bool {
 /// `nether_portal_spawns_piglin`, `piglin_safe` = not `piglins_zombify`, `has_raids` = `can_start_raid`,
 /// `bed_works` = a bed rule that doesn't destroy the bed, `respawn_anchor_works`), each attribute's 26.3
 /// default where it is not set; `effects` from the sky box, and `fixed_time` for a fixed-time dimension.
+/// 1.21.6 to 1.21.10 also read `cloud_height` (an int, no clouds without it) where 26.3 has the attribute
+/// `visual/cloud_height` (192.33 in its overworld), rounded.
 /// Whether anything changed (nothing where the entry already names them).
-fn old_dimension_type(data: &mut Tag) -> bool {
+fn old_dimension_type(version: ServerVersion, data: &mut Tag) -> bool {
     if data.get("ultrawarm").is_some() {
         return false;
     }
@@ -335,6 +337,16 @@ fn old_dimension_type(data: &mut Tag) -> bool {
         _ => "minecraft:overworld",
     };
     let fixed = matches!(data.get("has_fixed_time"), Some(Tag::Byte(v)) if *v != 0);
+    let cloud_height = if !version.at_most(ServerVersion::V1_21_5) {
+        match attribute_value(data, "visual/cloud_height") {
+            Some(Tag::Float(bits)) => Some(f32::from_bits(*bits) as f64),
+            Some(Tag::Double(bits)) => Some(f64::from_bits(*bits)),
+            Some(Tag::Int(v)) => Some(*v as f64),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let Tag::Compound(root) = data else {
         return false;
     };
@@ -343,6 +355,11 @@ fn old_dimension_type(data: &mut Tag) -> bool {
     }
     root.entry(JavaString::from("effects"))
         .or_insert_with(|| Tag::String(effects.into()));
+    if let Some(height) = cloud_height
+        && !root.contains_key(&JavaString::from("cloud_height"))
+    {
+        root.insert("cloud_height".into(), Tag::Int(height.round() as i32));
+    }
     if fixed && !root.contains_key(&JavaString::from("fixed_time")) {
         root.insert(
             "fixed_time".into(),
@@ -818,6 +835,60 @@ mod tests {
                 .get("ultrawarm")
                 .is_none()
         }));
+    }
+
+    /// 1.21.6 to 1.21.10's `DimensionType` reads `cloud_height` (an optional int, `Optional<Integer>` of
+    /// `Codec.intRange` in `enn` of 1.21.10; vanilla's overworld.json has 192 there from 1.21.6, 1.21.5 has no
+    /// such field). 26.3 carries it as `visual/cloud_height` (192.33); without it the client draws no clouds.
+    #[test]
+    fn a_1_21_6_to_1_21_10_client_gets_the_cloud_height_of_a_data_pack_overworld() {
+        let tall = |cloud: Option<Tag>| {
+            let mut attributes = vec![(
+                "minecraft:gameplay/nether_portal_spawns_piglin",
+                Tag::Byte(1),
+            )];
+            if let Some(cloud) = cloud {
+                attributes.push(("minecraft:visual/cloud_height", cloud));
+            }
+            Tag::compound([
+                ("min_y", Tag::Int(-64)),
+                ("height", Tag::Int(2096)),
+                ("skybox", s("overworld")),
+                ("attributes", Tag::compound(attributes)),
+            ])
+        };
+        let cloud = |version: ServerVersion, value: Option<Tag>| {
+            let bytes = payload(
+                "minecraft:dimension_type",
+                vec![("minecraft:overworld", Some(tall(value)))],
+            );
+            let out = read(&registry_data(version, &bytes).unwrap().unwrap());
+            out.entries[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("cloud_height")
+                .cloned()
+        };
+        let default = Some(Tag::Float(192.33_f32.to_bits()));
+        for version in [
+            ServerVersion::V1_21_10,
+            ServerVersion::V1_21_8,
+            ServerVersion::V1_21_6,
+        ] {
+            // 26.3's default 192.33 rounds to vanilla's 192.
+            assert_eq!(cloud(version, default.clone()), Some(Tag::Int(192)));
+            assert_eq!(
+                cloud(version, Some(Tag::Double(300.6_f64.to_bits()))),
+                Some(Tag::Int(301))
+            );
+            // No attribute: no clouds, as the nether and the end.
+            assert_eq!(cloud(version, None), None);
+        }
+        // 1.21.5 and older have no such field.
+        for version in [ServerVersion::V1_21_5, ServerVersion::V1_21_4] {
+            assert_eq!(cloud(version, default.clone()), None);
+        }
     }
 
     #[test]
