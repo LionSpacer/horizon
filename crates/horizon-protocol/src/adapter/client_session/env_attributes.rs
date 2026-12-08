@@ -21,7 +21,9 @@
 //! `fog_color`, `sky_color` and `water_fog_color`, which 1.21.11 moved into attributes, and read every
 //! colour as a number where 26.3 writes `"#rrggbb"` ("No key fog_color", "Not a number"). A data pack's biome
 //! gets the three from its attributes (an `override` or plain value), else from the overworld's (fog
-//! `#c0d8ff`, sky `#78a7ff`) and 1.21.10's default water fog (`#050533`), and its colours as numbers.
+//! `#c0d8ff`, sky `#78a7ff`) and 1.21.10's default water fog (`#050533`), and its colours as numbers. A data
+//! pack's dimension type (an overworld made taller, say) gets back the six fields those releases need
+//! ("No key ultrawarm"), see [`old_dimension_type`].
 //! Taken from the vanilla jars: the names in `EnvironmentAttributes` and `AttributeModifier$OperationId` of
 //! 1.21.11, 26.1.2, 26.2 and 26.3 (26.1, 26.1.1 and 26.1.2 have the same), and `BiomeSpecialEffects`' fields
 //! of 1.20.5, 1.21.4 and 1.21.10.
@@ -159,15 +161,17 @@ pub(super) fn registry_data(version: ServerVersion, payload: &[u8]) -> Result<Op
     let Some(field) = field(&registry) else {
         return Ok(None);
     };
-    if before_attributes && registry != BIOMES {
+    if before_attributes && registry != BIOMES && registry != DIMENSION_TYPE {
         return Ok(None);
     }
     let mut p = configuration::RegistryData::read(&mut Reader::new(payload))?;
     let mut changed = false;
     for e in &mut p.entries {
         if let Some(data) = &mut e.data {
-            changed |= if before_attributes {
+            changed |= if before_attributes && registry == BIOMES {
                 old_effects(data)
+            } else if before_attributes {
+                old_dimension_type(data)
             } else {
                 rewrite(version, data, field)
             };
@@ -182,6 +186,7 @@ pub(super) fn registry_data(version: ServerVersion, payload: &[u8]) -> Result<Op
 }
 
 const BIOMES: &str = "minecraft:worldgen/biome";
+const DIMENSION_TYPE: &str = "minecraft:dimension_type";
 /// The colours a biome's `effects` had to name before 1.21.11: (field, attribute, value without either).
 const OLD_COLOURS: &[(&str, &str, i32)] = &[
     ("fog_color", "visual/fog_color", 0xc0d8ff),
@@ -205,6 +210,19 @@ const EFFECT_COLOURS: &[&str] = &[
 fn colour(tag: &Tag) -> Option<i32> {
     match tag {
         Tag::Int(v) => Some(*v),
+        // `[r, g, b]` from 0 to 1 (26.3's `ExtraCodecs.RGB_COLOR_CODEC` alternative).
+        Tag::List(parts) if parts.len() == 3 => {
+            let mut rgb = 0;
+            for part in parts {
+                let v = match part {
+                    Tag::Float(bits) => f32::from_bits(*bits) as f64,
+                    Tag::Double(bits) => f64::from_bits(*bits),
+                    _ => return None,
+                };
+                rgb = (rgb << 8) | (v.clamp(0.0, 1.0) * 255.0).round() as i32;
+            }
+            Some(rgb)
+        }
         Tag::String(s) => {
             let s = s.to_string_lossy();
             let hex = s.strip_prefix('#')?;
@@ -261,7 +279,7 @@ fn old_effects(data: &mut Tag) -> bool {
     }
     for field in EFFECT_COLOURS {
         let key = JavaString::from(*field);
-        if let Some(tag @ Tag::String(_)) = effects.get(&key) {
+        if let Some(tag @ (Tag::String(_) | Tag::List(_))) = effects.get(&key) {
             if let Some(v) = colour(tag) {
                 effects.insert(key, Tag::Int(v));
                 changed = true;
@@ -269,6 +287,69 @@ fn old_effects(data: &mut Tag) -> bool {
         }
     }
     changed
+}
+
+/// A boolean attribute of `data` (plain or behind `override`), else its default.
+fn flag(data: &Tag, name: &str, default: bool) -> bool {
+    match attribute_value(data, name) {
+        Some(Tag::Byte(v)) => *v != 0,
+        _ => default,
+    }
+}
+
+/// A dimension type as a release before 1.21.11 reads it: the six fields 1.21.11 moved into attributes,
+/// back from those attributes as its data fixer moved them (`ultrawarm` = `water_evaporates`, `natural` =
+/// `nether_portal_spawns_piglin`, `piglin_safe` = not `piglins_zombify`, `has_raids` = `can_start_raid`,
+/// `bed_works` = a bed rule that doesn't destroy the bed, `respawn_anchor_works`), each attribute's 26.3
+/// default where it is not set; `effects` from the sky box, and `fixed_time` for a fixed-time dimension.
+/// Whether anything changed (nothing where the entry already names them).
+fn old_dimension_type(data: &mut Tag) -> bool {
+    if data.get("ultrawarm").is_some() {
+        return false;
+    }
+    let bed_works = match attribute_value(data, "gameplay/bed_rule") {
+        Some(rule) => !matches!(rule.get("destroy_on_use"), Some(Tag::Byte(v)) if *v != 0),
+        None => true,
+    };
+    let ultrawarm = flag(data, "gameplay/water_evaporates", false);
+    let fields = [
+        ("ultrawarm", ultrawarm),
+        (
+            "natural",
+            flag(data, "gameplay/nether_portal_spawns_piglin", false),
+        ),
+        ("piglin_safe", !flag(data, "gameplay/piglins_zombify", true)),
+        ("has_raids", flag(data, "gameplay/can_start_raid", true)),
+        ("bed_works", bed_works),
+        (
+            "respawn_anchor_works",
+            flag(data, "gameplay/respawn_anchor_works", false),
+        ),
+    ];
+    let skybox = string(data.get("skybox"));
+    let nether = skybox.as_deref() == Some("none")
+        || string(data.get("cardinal_light")).as_deref() == Some("nether");
+    let effects = match skybox.as_deref() {
+        Some("end") => "minecraft:the_end",
+        _ if nether => "minecraft:the_nether",
+        _ => "minecraft:overworld",
+    };
+    let fixed = matches!(data.get("has_fixed_time"), Some(Tag::Byte(v)) if *v != 0);
+    let Tag::Compound(root) = data else {
+        return false;
+    };
+    for (field, value) in fields {
+        root.insert(field.into(), Tag::Byte(value as i8));
+    }
+    root.entry(JavaString::from("effects"))
+        .or_insert_with(|| Tag::String(effects.into()));
+    if fixed && !root.contains_key(&JavaString::from("fixed_time")) {
+        root.insert(
+            "fixed_time".into(),
+            Tag::Long(if nether { 18000 } else { 6000 }),
+        );
+    }
+    true
 }
 
 #[cfg(test)]
@@ -613,7 +694,15 @@ mod tests {
             "minecraft:dimension_type",
             vec![("aether:aether", Some(old_autumn()))],
         );
-        assert_eq!(registry_data(ServerVersion::V1_21_10, &dim).unwrap(), None);
+        // A dimension type gets its old fields, not a biome's effects.
+        let dim = read(
+            &registry_data(ServerVersion::V1_21_10, &dim)
+                .unwrap()
+                .unwrap(),
+        );
+        let dim = dim.entries[0].data.as_ref().unwrap();
+        assert_eq!(dim.get("ultrawarm"), Some(&Tag::Byte(0)));
+        assert_eq!(dim.get("effects").and_then(|e| e.get("fog_color")), None);
     }
 
     fn old_autumn() -> Tag {
@@ -636,5 +725,135 @@ mod tests {
                 ]),
             ),
         ])
+    }
+
+    #[test]
+    fn a_1_21_10_client_gets_a_26_3_dimension_type_with_the_fields_it_needs() {
+        let tall = Tag::compound([
+            ("min_y", Tag::Int(-64)),
+            ("height", Tag::Int(2096)),
+            ("has_skylight", Tag::Byte(1)),
+            ("skybox", s("overworld")),
+            (
+                "attributes",
+                Tag::compound([
+                    (
+                        "minecraft:gameplay/nether_portal_spawns_piglin",
+                        Tag::Byte(1),
+                    ),
+                    ("minecraft:gameplay/respawn_anchor_works", Tag::Byte(0)),
+                    (
+                        "minecraft:gameplay/bed_rule",
+                        Tag::compound([
+                            ("can_sleep", s("when_dark")),
+                            ("can_set_spawn", s("always")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let nether = Tag::compound([
+            ("has_fixed_time", Tag::Byte(1)),
+            ("skybox", s("none")),
+            ("cardinal_light", s("nether")),
+            (
+                "attributes",
+                Tag::compound([
+                    ("minecraft:gameplay/water_evaporates", Tag::Byte(1)),
+                    ("minecraft:gameplay/piglins_zombify", Tag::Byte(0)),
+                    ("minecraft:gameplay/can_start_raid", Tag::Byte(0)),
+                    ("minecraft:gameplay/respawn_anchor_works", Tag::Byte(1)),
+                    (
+                        "minecraft:gameplay/bed_rule",
+                        Tag::compound([
+                            ("can_sleep", s("never")),
+                            ("destroy_on_use", Tag::Byte(1)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let bytes = payload(
+            "minecraft:dimension_type",
+            vec![
+                ("minecraft:overworld", Some(tall)),
+                ("aether:hot", Some(nether)),
+                ("minecraft:the_end", None),
+            ],
+        );
+        let out = read(
+            &registry_data(ServerVersion::V1_21_10, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let get = |i: usize, k: &str| out.entries[i].data.as_ref().unwrap().get(k).cloned();
+        let b = |v: bool| Some(Tag::Byte(v as i8));
+        // The overworld's values of 1.21.10, its height kept.
+        assert_eq!(get(0, "ultrawarm"), b(false));
+        assert_eq!(get(0, "natural"), b(true));
+        assert_eq!(get(0, "piglin_safe"), b(false));
+        assert_eq!(get(0, "has_raids"), b(true));
+        assert_eq!(get(0, "bed_works"), b(true));
+        assert_eq!(get(0, "respawn_anchor_works"), b(false));
+        assert_eq!(get(0, "effects"), Some(s("minecraft:overworld")));
+        assert_eq!(get(0, "fixed_time"), None);
+        assert_eq!(get(0, "height"), Some(Tag::Int(2096)));
+        // The nether's.
+        assert_eq!(get(1, "ultrawarm"), b(true));
+        assert_eq!(get(1, "natural"), b(false));
+        assert_eq!(get(1, "piglin_safe"), b(true));
+        assert_eq!(get(1, "has_raids"), b(false));
+        assert_eq!(get(1, "bed_works"), b(false));
+        assert_eq!(get(1, "respawn_anchor_works"), b(true));
+        assert_eq!(get(1, "effects"), Some(s("minecraft:the_nether")));
+        assert_eq!(get(1, "fixed_time"), Some(Tag::Long(18000)));
+        assert_eq!(out.entries[2].data, None);
+        // 1.21.11 reads the 26.3 shape (attributes) and is not given the old fields.
+        let newer = registry_data(ServerVersion::V1_21_11, &bytes).unwrap();
+        assert!(newer.is_none_or(|p| {
+            read(&p).entries[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("ultrawarm")
+                .is_none()
+        }));
+    }
+
+    #[test]
+    fn a_colour_as_three_floats_becomes_a_number() {
+        let f = |v: f32| Tag::Float(v.to_bits());
+        assert_eq!(
+            colour(&Tag::List(vec![f(1.0), f(0.5), f(0.0)])),
+            Some(0xff8000)
+        );
+        let biome = Tag::compound([
+            (
+                "attributes",
+                Tag::compound([(
+                    "minecraft:visual/sky_color",
+                    Tag::List(vec![f(0.0), f(0.0), f(1.0)]),
+                )]),
+            ),
+            (
+                "effects",
+                Tag::compound([("water_color", Tag::List(vec![f(0.0), f(1.0), f(0.0)]))]),
+            ),
+        ]);
+        let bytes = payload("minecraft:worldgen/biome", vec![("aether:x", Some(biome))]);
+        let out = read(
+            &registry_data(ServerVersion::V1_21_10, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let effects = out.entries[0]
+            .data
+            .as_ref()
+            .unwrap()
+            .get("effects")
+            .unwrap()
+            .clone();
+        assert_eq!(effects.get("water_color"), Some(&Tag::Int(0x00ff00)));
+        assert_eq!(effects.get("sky_color"), Some(&Tag::Int(0x0000ff)));
     }
 }
