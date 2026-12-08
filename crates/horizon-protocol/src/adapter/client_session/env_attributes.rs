@@ -1,0 +1,446 @@
+//! Environment attributes in the registry data of an older client: what its release cannot read is turned
+//! into what it can, or left out.
+//!
+//! Biomes and dimension types carry an `attributes` map, timelines a `tracks` map, both keyed by environment
+//! attribute (1.21.11 brought them). An entry is a plain value or `{argument, modifier}`; a track has an
+//! optional `modifier`. 26.3 added three attributes and two modifiers: `append` (a list attribute such as
+//! `visual/ambient_particles` gets the argument after the value below it) and `overlay` (only for
+//! `gameplay/natural_mob_spawns`). An older client parses the whole registry with its own codecs, so one data
+//! pack biome with `"modifier": "append"` or a 26.3 attribute fails it ("Failed to parse value" in
+//! `worldgen/biome`) and the client leaves with a network protocol error.
+//!
+//! Vanilla's entries are not sent with data to a client that has its release's core pack (synced.rs), so
+//! this only touches data packs' entries:
+//! - an attribute the release lacks is left out (its effect can't be shown there anyway);
+//! - `append` becomes the plain argument: in a biome or dimension type the value it is added to is the
+//!   attribute's default or the dimension's, which for the list attributes is empty unless a dimension type
+//!   sets one; a track loses its modifier (override);
+//! - another modifier the release lacks leaves out its entry or track.
+//!
+//! Releases before 1.21.11 ignore an `attributes` map as an unknown field, so nothing is done for them.
+//! Taken from the vanilla jars: the names in `EnvironmentAttributes` and `AttributeModifier$OperationId` of
+//! 1.21.11, 26.1.2, 26.2 and 26.3 (26.1, 26.1.1 and 26.1.2 have the same).
+use horizon_core::nbt::{Compound, JavaString, Tag};
+
+use crate::{
+    Result,
+    adapter::ServerVersion,
+    buf::{Codec, Reader, Writer},
+    packets::configuration,
+};
+
+/// 26.3's attributes 26.2 and 26.1 lack.
+const NEW_IN_26_3: &[&str] = &[
+    "gameplay/creature_world_gen_spawn_probability",
+    "gameplay/natural_mob_spawns",
+    "gameplay/straw_bed_rule",
+];
+/// 26.1's attributes 1.21.11 lacks.
+const NEW_IN_26_1: &[&str] = &[
+    "visual/ambient_light_color",
+    "visual/block_light_tint",
+    "visual/night_vision_color",
+];
+/// 26.3's modifiers every older release lacks (1.21.11 to 26.2 have the same set).
+const MODIFIERS_NEW_IN_26_3: &[&str] = &["append", "overlay"];
+const APPEND: &str = "append";
+
+/// Whether `version` reads environment attributes at all and lacks some of 26.3's.
+fn reads_attributes(version: ServerVersion) -> bool {
+    matches!(
+        version,
+        ServerVersion::V26_2 | ServerVersion::V26_1 | ServerVersion::V1_21_11
+    )
+}
+
+fn lacks_attribute(version: ServerVersion, key: &str) -> bool {
+    let name = key.strip_prefix("minecraft:").unwrap_or(key);
+    match version {
+        ServerVersion::V26_2 | ServerVersion::V26_1 => NEW_IN_26_3.contains(&name),
+        ServerVersion::V1_21_11 => NEW_IN_26_3.contains(&name) || NEW_IN_26_1.contains(&name),
+        _ => false,
+    }
+}
+
+/// The map of environment attributes in an entry of `registry`, by its field name.
+fn field(registry: &str) -> Option<&'static str> {
+    match registry {
+        "minecraft:worldgen/biome" | "minecraft:dimension_type" => Some("attributes"),
+        "minecraft:timeline" => Some("tracks"),
+        _ => None,
+    }
+}
+
+fn string(tag: Option<&Tag>) -> Option<String> {
+    match tag {
+        Some(Tag::String(s)) => Some(s.to_string_lossy()),
+        _ => None,
+    }
+}
+
+enum Entry {
+    Keep,
+    Drop,
+    Replace(Tag),
+}
+
+/// One entry of an `attributes` map (`track`: false) or `tracks` map (true).
+fn entry(value: &Tag, track: bool) -> Entry {
+    let Tag::Compound(map) = value else {
+        return Entry::Keep;
+    };
+    let Some(modifier) = string(value.get("modifier")) else {
+        return Entry::Keep;
+    };
+    // A plain value that is a compound of its own has no `argument` next to a `modifier`.
+    if !track && value.get("argument").is_none() {
+        return Entry::Keep;
+    }
+    let name = modifier.strip_prefix("minecraft:").unwrap_or(&modifier);
+    if !MODIFIERS_NEW_IN_26_3.contains(&name) {
+        return Entry::Keep;
+    }
+    if name != APPEND {
+        return Entry::Drop;
+    }
+    if track {
+        let mut map: Compound = map.clone();
+        map.remove(&JavaString::from("modifier"));
+        Entry::Replace(Tag::Compound(map))
+    } else {
+        match value.get("argument") {
+            Some(argument) => Entry::Replace(argument.clone()),
+            None => Entry::Drop,
+        }
+    }
+}
+
+/// `data`'s attribute map made readable for `version`; whether anything changed.
+fn rewrite(version: ServerVersion, data: &mut Tag, field: &str) -> bool {
+    let track = field == "tracks";
+    let Some(Tag::Compound(map)) = data.get_mut(field) else {
+        return false;
+    };
+    let mut changed = false;
+    map.retain(|key, value| {
+        if lacks_attribute(version, &key.to_string_lossy()) {
+            changed = true;
+            return false;
+        }
+        match entry(value, track) {
+            Entry::Keep => true,
+            Entry::Drop => {
+                changed = true;
+                false
+            }
+            Entry::Replace(new) => {
+                *value = new;
+                changed = true;
+                true
+            }
+        }
+    });
+    changed
+}
+
+/// `payload` (a `registry_data`) with its environment attributes readable for `version`; `None`: as it is.
+pub(super) fn registry_data(version: ServerVersion, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+    if !reads_attributes(version) {
+        return Ok(None);
+    }
+    let registry = Reader::new(payload).string(32767)?;
+    let Some(field) = field(&registry) else {
+        return Ok(None);
+    };
+    let mut p = configuration::RegistryData::read(&mut Reader::new(payload))?;
+    let mut changed = false;
+    for e in &mut p.entries {
+        if let Some(data) = &mut e.data {
+            changed |= rewrite(version, data, field);
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let mut w = Writer::new();
+    configuration::RegistryData::write(&p, &mut w);
+    Ok(Some(w.data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packets::configuration::{RegistryData, RegistryEntry};
+
+    fn s(v: &str) -> Tag {
+        Tag::String(v.into())
+    }
+
+    fn particles(id: &str) -> Tag {
+        Tag::List(vec![Tag::compound([(
+            "particle",
+            Tag::compound([("type", s(id))]),
+        )])])
+    }
+
+    fn payload(registry: &str, entries: Vec<(&str, Option<Tag>)>) -> Vec<u8> {
+        let mut w = Writer::new();
+        RegistryData::write(
+            &RegistryData {
+                registry: registry.into(),
+                entries: entries
+                    .into_iter()
+                    .map(|(id, data)| RegistryEntry {
+                        id: id.into(),
+                        data,
+                    })
+                    .collect(),
+            },
+            &mut w,
+        );
+        w.data
+    }
+
+    fn read(bytes: &[u8]) -> RegistryData {
+        RegistryData::read(&mut Reader::new(bytes)).unwrap()
+    }
+
+    /// A data pack biome as 26.3 writes it: an appended particle list, a 26.3-only attribute with 26.3's
+    /// `overlay`, one 26.1 added, and a plain colour.
+    fn autumn() -> Tag {
+        Tag::compound([
+            ("has_precipitation", Tag::Byte(1)),
+            (
+                "attributes",
+                Tag::compound([
+                    (
+                        "minecraft:visual/ambient_particles",
+                        Tag::compound([
+                            ("argument", particles("minecraft:cherry_leaves")),
+                            ("modifier", s("append")),
+                        ]),
+                    ),
+                    (
+                        "minecraft:gameplay/natural_mob_spawns",
+                        Tag::compound([
+                            (
+                                "argument",
+                                Tag::compound([("spawn_costs", Tag::Compound(Compound::new()))]),
+                            ),
+                            ("modifier", s("overlay")),
+                        ]),
+                    ),
+                    ("minecraft:visual/block_light_tint", s("#ffd0a0")),
+                    ("minecraft:visual/sky_color", s("#78a7ff")),
+                    (
+                        "minecraft:visual/fog_color",
+                        Tag::compound([("argument", s("#c0d8ff")), ("modifier", s("override"))]),
+                    ),
+                ]),
+            ),
+        ])
+    }
+
+    fn attributes(r: &RegistryData, entry: usize) -> Compound {
+        match r.entries[entry].data.as_ref().unwrap().get("attributes") {
+            Some(Tag::Compound(m)) => m.clone(),
+            other => panic!("attributes: {other:?}"),
+        }
+    }
+
+    fn key(name: &str) -> JavaString {
+        name.into()
+    }
+
+    #[test]
+    fn a_26_2_client_gets_an_appended_list_as_its_plain_value_and_no_26_3_attribute() {
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![
+                ("minecraft:plains", None),
+                ("aether:autumn", Some(autumn())),
+            ],
+        );
+        let out = read(
+            &registry_data(ServerVersion::V26_2, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(out.entries.len(), 2);
+        assert_eq!(
+            out.entries[0].data, None,
+            "a vanilla entry stays without data"
+        );
+        let a = attributes(&out, 1);
+        assert_eq!(
+            a.get(&key("minecraft:visual/ambient_particles")),
+            Some(&particles("minecraft:cherry_leaves"))
+        );
+        assert!(!a.contains_key(&key("minecraft:gameplay/natural_mob_spawns")));
+        assert_eq!(
+            a.get(&key("minecraft:visual/block_light_tint")),
+            Some(&s("#ffd0a0"))
+        );
+        assert_eq!(
+            a.get(&key("minecraft:visual/sky_color")),
+            Some(&s("#78a7ff"))
+        );
+        assert_eq!(
+            a.get(&key("minecraft:visual/fog_color")),
+            Some(&Tag::compound([
+                ("argument", s("#c0d8ff")),
+                ("modifier", s("override"))
+            ])),
+            "a modifier 26.2 has stays"
+        );
+        assert_eq!(
+            out.entries[1]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("has_precipitation"),
+            Some(&Tag::Byte(1))
+        );
+        // 26.1 reads the same attributes and modifiers as 26.2.
+        assert_eq!(
+            registry_data(ServerVersion::V26_1, &bytes).unwrap(),
+            registry_data(ServerVersion::V26_2, &bytes).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_1_21_11_client_also_loses_the_attributes_26_1_added() {
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![("aether:autumn", Some(autumn()))],
+        );
+        let out = read(
+            &registry_data(ServerVersion::V1_21_11, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let a = attributes(&out, 0);
+        assert!(!a.contains_key(&key("minecraft:visual/block_light_tint")));
+        assert!(a.contains_key(&key("minecraft:visual/ambient_particles")));
+        assert!(a.contains_key(&key("minecraft:visual/sky_color")));
+    }
+
+    #[test]
+    fn the_pinned_version_and_releases_without_attributes_get_the_payload_as_it_is() {
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![("aether:autumn", Some(autumn()))],
+        );
+        for v in [
+            ServerVersion::Current,
+            ServerVersion::V1_21_10,
+            ServerVersion::V1_20_6,
+        ] {
+            assert_eq!(registry_data(v, &bytes).unwrap(), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_readable_entry_or_another_registry_is_left_as_it_is() {
+        let plain = Tag::compound([(
+            "attributes",
+            Tag::compound([
+                ("minecraft:visual/sky_color", s("#78a7ff")),
+                // A plain compound value is no modifier entry.
+                (
+                    "minecraft:audio/background_music",
+                    Tag::compound([(
+                        "default",
+                        Tag::compound([("sound", s("minecraft:music.game"))]),
+                    )]),
+                ),
+            ]),
+        )]);
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![("aether:plain", Some(plain))],
+        );
+        assert_eq!(registry_data(ServerVersion::V26_2, &bytes).unwrap(), None);
+        let other = payload("minecraft:damage_type", vec![("aether:x", Some(autumn()))]);
+        assert_eq!(registry_data(ServerVersion::V26_2, &other).unwrap(), None);
+    }
+
+    #[test]
+    fn dimension_types_and_unnamespaced_keys_are_rewritten_too() {
+        let dim = Tag::compound([(
+            "attributes",
+            Tag::compound([
+                ("gameplay/straw_bed_rule", s("x")),
+                ("visual/sky_color", s("#000000")),
+            ]),
+        )]);
+        let bytes = payload(
+            "minecraft:dimension_type",
+            vec![("aether:aether", Some(dim))],
+        );
+        let out = read(
+            &registry_data(ServerVersion::V26_2, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let a = attributes(&out, 0);
+        assert_eq!(a.len(), 1);
+        assert!(a.contains_key(&key("visual/sky_color")));
+    }
+
+    #[test]
+    fn a_timeline_track_loses_append_and_a_track_26_2_lacks_goes() {
+        let keyframes = Tag::List(vec![Tag::compound([
+            ("ticks", Tag::Int(0)),
+            ("value", particles("minecraft:snowflake")),
+        ])]);
+        let timeline = Tag::compound([
+            ("period_ticks", Tag::Int(24000)),
+            (
+                "tracks",
+                Tag::compound([
+                    (
+                        "minecraft:visual/ambient_particles",
+                        Tag::compound([
+                            ("keyframes", keyframes.clone()),
+                            ("modifier", s("append")),
+                        ]),
+                    ),
+                    (
+                        "minecraft:gameplay/natural_mob_spawns",
+                        Tag::compound([("keyframes", keyframes.clone())]),
+                    ),
+                    (
+                        "minecraft:audio/firefly_bush_sounds",
+                        Tag::compound([("keyframes", keyframes.clone()), ("modifier", s("or"))]),
+                    ),
+                ]),
+            ),
+        ]);
+        let bytes = payload(
+            "minecraft:timeline",
+            vec![("aether:seasons", Some(timeline))],
+        );
+        let out = read(
+            &registry_data(ServerVersion::V26_2, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let tracks = match out.entries[0].data.as_ref().unwrap().get("tracks") {
+            Some(Tag::Compound(m)) => m.clone(),
+            other => panic!("tracks: {other:?}"),
+        };
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(
+            tracks.get(&key("minecraft:visual/ambient_particles")),
+            Some(&Tag::compound([("keyframes", keyframes.clone())]))
+        );
+        assert_eq!(
+            tracks.get(&key("minecraft:audio/firefly_bush_sounds")),
+            Some(&Tag::compound([
+                ("keyframes", keyframes),
+                ("modifier", s("or"))
+            ]))
+        );
+    }
+}
