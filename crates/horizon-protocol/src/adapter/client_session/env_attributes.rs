@@ -17,9 +17,14 @@
 //!   sets one; a track loses its modifier (override);
 //! - another modifier the release lacks leaves out its entry or track.
 //!
-//! Releases before 1.21.11 ignore an `attributes` map as an unknown field, so nothing is done for them.
+//! Releases before 1.21.11 ignore an `attributes` map as an unknown field, but their biome `effects` need
+//! `fog_color`, `sky_color` and `water_fog_color`, which 1.21.11 moved into attributes, and read every
+//! colour as a number where 26.3 writes `"#rrggbb"` ("No key fog_color", "Not a number"). A data pack's biome
+//! gets the three from its attributes (an `override` or plain value), else from the overworld's (fog
+//! `#c0d8ff`, sky `#78a7ff`) and 1.21.10's default water fog (`#050533`), and its colours as numbers.
 //! Taken from the vanilla jars: the names in `EnvironmentAttributes` and `AttributeModifier$OperationId` of
-//! 1.21.11, 26.1.2, 26.2 and 26.3 (26.1, 26.1.1 and 26.1.2 have the same).
+//! 1.21.11, 26.1.2, 26.2 and 26.3 (26.1, 26.1.1 and 26.1.2 have the same), and `BiomeSpecialEffects`' fields
+//! of 1.20.5, 1.21.4 and 1.21.10.
 use horizon_core::nbt::{Compound, JavaString, Tag};
 
 use crate::{
@@ -145,18 +150,27 @@ fn rewrite(version: ServerVersion, data: &mut Tag, field: &str) -> bool {
 
 /// `payload` (a `registry_data`) with its environment attributes readable for `version`; `None`: as it is.
 pub(super) fn registry_data(version: ServerVersion, payload: &[u8]) -> Result<Option<Vec<u8>>> {
-    if !reads_attributes(version) {
+    let before_attributes =
+        version != ServerVersion::Current && version.at_most(ServerVersion::V1_21_10);
+    if !reads_attributes(version) && !before_attributes {
         return Ok(None);
     }
     let registry = Reader::new(payload).string(32767)?;
     let Some(field) = field(&registry) else {
         return Ok(None);
     };
+    if before_attributes && registry != BIOMES {
+        return Ok(None);
+    }
     let mut p = configuration::RegistryData::read(&mut Reader::new(payload))?;
     let mut changed = false;
     for e in &mut p.entries {
         if let Some(data) = &mut e.data {
-            changed |= rewrite(version, data, field);
+            changed |= if before_attributes {
+                old_effects(data)
+            } else {
+                rewrite(version, data, field)
+            };
         }
     }
     if !changed {
@@ -165,6 +179,96 @@ pub(super) fn registry_data(version: ServerVersion, payload: &[u8]) -> Result<Op
     let mut w = Writer::new();
     configuration::RegistryData::write(&p, &mut w);
     Ok(Some(w.data))
+}
+
+const BIOMES: &str = "minecraft:worldgen/biome";
+/// The colours a biome's `effects` had to name before 1.21.11: (field, attribute, value without either).
+const OLD_COLOURS: &[(&str, &str, i32)] = &[
+    ("fog_color", "visual/fog_color", 0xc0d8ff),
+    ("sky_color", "visual/sky_color", 0x78a7ff),
+    ("water_fog_color", "visual/water_fog_color", 0x050533),
+];
+/// The `effects` colours 26.3 may write as `"#rrggbb"` (`dry_foliage_color` from 1.21.5 on; an older client
+/// skips it as an unknown field).
+const EFFECT_COLOURS: &[&str] = &[
+    "fog_color",
+    "sky_color",
+    "water_fog_color",
+    "water_color",
+    "foliage_color",
+    "dry_foliage_color",
+    "grass_color",
+];
+
+/// A colour as the number a release before 1.21.11 reads: `"#rrggbb"` or `"#aarrggbb"` (alpha dropped), or an
+/// int as it is.
+fn colour(tag: &Tag) -> Option<i32> {
+    match tag {
+        Tag::Int(v) => Some(*v),
+        Tag::String(s) => {
+            let s = s.to_string_lossy();
+            let hex = s.strip_prefix('#')?;
+            if hex.len() != 6 && hex.len() != 8 {
+                return None;
+            }
+            u32::from_str_radix(hex, 16)
+                .ok()
+                .map(|v| (v & 0xff_ffff) as i32)
+        }
+        _ => None,
+    }
+}
+
+/// An attribute's own value in a biome's `attributes`: plain or behind `override`.
+fn attribute_value<'a>(data: &'a Tag, name: &str) -> Option<&'a Tag> {
+    let Some(Tag::Compound(map)) = data.get("attributes") else {
+        return None;
+    };
+    let value = map.iter().find_map(|(k, v)| {
+        let k = k.to_string_lossy();
+        (k.strip_prefix("minecraft:").unwrap_or(&k) == name).then_some(v)
+    })?;
+    match string(value.get("modifier")) {
+        None => Some(value),
+        Some(m) if m == "override" => value.get("argument"),
+        Some(_) => None,
+    }
+}
+
+/// A biome's `effects` as a release before 1.21.11 reads them; whether anything changed.
+fn old_effects(data: &mut Tag) -> bool {
+    let found: Vec<(&str, i32)> = OLD_COLOURS
+        .iter()
+        .filter(|(field, _, _)| data.get("effects").and_then(|e| e.get(field)).is_none())
+        .map(|(field, attribute, default)| {
+            let value = attribute_value(data, attribute).and_then(colour);
+            (*field, value.unwrap_or(*default))
+        })
+        .collect();
+    let Tag::Compound(root) = data else {
+        return false;
+    };
+    let effects = root
+        .entry(JavaString::from("effects"))
+        .or_insert_with(|| Tag::Compound(Compound::new()));
+    let Tag::Compound(effects) = effects else {
+        return false;
+    };
+    let mut changed = false;
+    for (field, value) in found {
+        effects.insert(field.into(), Tag::Int(value));
+        changed = true;
+    }
+    for field in EFFECT_COLOURS {
+        let key = JavaString::from(*field);
+        if let Some(tag @ Tag::String(_)) = effects.get(&key) {
+            if let Some(v) = colour(tag) {
+                effects.insert(key, Tag::Int(v));
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -326,18 +430,28 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_version_and_releases_without_attributes_get_the_payload_as_it_is() {
+    fn the_pinned_version_gets_the_payload_as_it_is_and_older_releases_keep_their_attributes_out() {
         let bytes = payload(
             "minecraft:worldgen/biome",
             vec![("aether:autumn", Some(autumn()))],
         );
-        for v in [
-            ServerVersion::Current,
-            ServerVersion::V1_21_10,
-            ServerVersion::V1_20_6,
-        ] {
-            assert_eq!(registry_data(v, &bytes).unwrap(), None, "{v:?}");
-        }
+        assert_eq!(registry_data(ServerVersion::Current, &bytes).unwrap(), None);
+        // Before 1.21.11 the attributes are skipped by the client and left as they are; only effects change.
+        let out = read(
+            &registry_data(ServerVersion::V1_21_10, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let data = out.entries[0].data.as_ref().unwrap();
+        assert_eq!(data.get("attributes"), autumn().get("attributes"));
+        assert_eq!(
+            data.get("effects").and_then(|e| e.get("fog_color")),
+            Some(&Tag::Int(0xc0d8ff))
+        );
+        assert_eq!(
+            data.get("effects").and_then(|e| e.get("sky_color")),
+            Some(&Tag::Int(0x78a7ff))
+        );
     }
 
     #[test]
@@ -442,5 +556,85 @@ mod tests {
                 ("modifier", s("or"))
             ]))
         );
+    }
+
+    #[test]
+    fn a_1_21_10_client_gets_the_biome_colours_its_effects_need_as_numbers() {
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![("aether:autumn", Some(old_autumn()))],
+        );
+        let out = read(
+            &registry_data(ServerVersion::V1_21_10, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let data = out.entries[0].data.as_ref().unwrap();
+        let effects = data.get("effects").unwrap();
+        assert_eq!(
+            effects.get("fog_color"),
+            Some(&Tag::Int(0xd2f0ff)),
+            "from an override"
+        );
+        assert_eq!(
+            effects.get("sky_color"),
+            Some(&Tag::Int(0x8fd8ff)),
+            "from a plain value"
+        );
+        assert_eq!(
+            effects.get("water_fog_color"),
+            Some(&Tag::Int(0x050533)),
+            "the default"
+        );
+        assert_eq!(effects.get("water_color"), Some(&Tag::Int(0x52d2ff)));
+        assert_eq!(
+            effects.get("foliage_color"),
+            Some(&Tag::Int(0xf4c82a)),
+            "alpha dropped"
+        );
+        assert!(
+            data.get("attributes").is_some(),
+            "an older client skips them"
+        );
+        // The same for the oldest release with known packs; a biome that has them all stays as it is.
+        assert_eq!(
+            registry_data(ServerVersion::V1_20_6, &bytes).unwrap(),
+            registry_data(ServerVersion::V1_21_10, &bytes).unwrap()
+        );
+        let again = payload(
+            "minecraft:worldgen/biome",
+            vec![("aether:autumn", Some(data.clone()))],
+        );
+        assert_eq!(
+            registry_data(ServerVersion::V1_21_10, &again).unwrap(),
+            None
+        );
+        let dim = payload(
+            "minecraft:dimension_type",
+            vec![("aether:aether", Some(old_autumn()))],
+        );
+        assert_eq!(registry_data(ServerVersion::V1_21_10, &dim).unwrap(), None);
+    }
+
+    fn old_autumn() -> Tag {
+        Tag::compound([
+            (
+                "attributes",
+                Tag::compound([
+                    (
+                        "minecraft:visual/fog_color",
+                        Tag::compound([("argument", s("#d2f0ff")), ("modifier", s("override"))]),
+                    ),
+                    ("minecraft:visual/sky_color", s("#8fd8ff")),
+                ]),
+            ),
+            (
+                "effects",
+                Tag::compound([
+                    ("water_color", s("#52d2ff")),
+                    ("foliage_color", s("#80f4c82a")),
+                ]),
+            ),
+        ])
     }
 }
