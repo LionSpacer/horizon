@@ -88,8 +88,9 @@ impl Game<'_> {
         if !self.is_logical_server() {
             return;
         }
-        let mut usages = Vec::new();
-        self.native_register_commands(&mut usages);
+        let mut registered = Vec::new();
+        self.native_register_commands(&mut registered);
+        let (usages, asked) = expand_aliases(registered);
         let vanilla = horizon_client::command::vanilla::session_dispatcher(
             &self.level.rule_registry,
             features,
@@ -104,7 +105,11 @@ impl Game<'_> {
         for p in problems {
             log::warn!("Horizon: a native mod's command was left out: {p}");
         }
-        let mut aliases = HashMap::new();
+        // An alias the tree left out (vanilla has the word) is no alias of the command.
+        let aliases: HashMap<String, String> = asked
+            .into_iter()
+            .filter(|(alias, _)| levels.contains_key(alias))
+            .collect();
         let secret = secret_roots(&usages);
         let state = &mut self.native_commands;
         state.generation = state.generation.wrapping_add(1);
