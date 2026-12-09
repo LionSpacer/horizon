@@ -381,7 +381,7 @@ struct Kept {
         Vec<String>,
         horizon_mod_runtime::attachments::Attachments,
     )>,
-    dimension: String,
+    dimension: horizon_core::LevelName,
 }
 
 impl Kept {
@@ -439,7 +439,7 @@ impl Kept {
                     horizon_mod_runtime::attachments::Attachments::clone(&g.attachments),
                 )
             }),
-            dimension: g.dimension.clone(),
+            dimension: g.dimension,
         }
     }
 

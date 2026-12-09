@@ -247,10 +247,7 @@ impl GuestList {
         self.mark_written(index);
         let before = index_fields(&self.rows[index]);
         let registration = self.rows[index].attachments.registration();
-        let dimension = self
-            .residency
-            .as_ref()
-            .map(|(_, key)| key(&self.rows[index].dimension));
+        let dimension = self.residency.as_ref().map(|_| self.rows[index].dimension);
         let released = self.rows[index].released;
         let edit = Edit {
             list: self,
@@ -592,7 +589,8 @@ struct Edit<'a> {
     index: usize,
     before: (u32, u128, i32, bool),
     registration: Option<horizon_mod_runtime::attachments::AttachmentRegistration>,
-    dimension: Option<mod_api::DimensionKey>,
+    /// The row's dimension as the edit found it (None: the list has no residency to rebind).
+    dimension: Option<horizon_core::LevelName>,
     released: bool,
 }
 fn index_fields(guest: &Guest) -> (u32, u128, i32, bool) {
@@ -629,13 +627,16 @@ impl Drop for Edit<'_> {
             }
             self.list.rows[self.index].residency.renew();
         }
-        let dimension = self
-            .list
-            .residency
-            .as_ref()
-            .map(|(_, key)| key(&self.list.rows[self.index].dimension));
+        // The key of a name is worked out from the name alone: the same name has the same key.
+        let dimension_changed = match (self.dimension, &self.list.residency) {
+            (Some(before), Some((_, key))) => {
+                let now = self.list.rows[self.index].dimension;
+                before != now && key(&before) != key(&now)
+            }
+            _ => false,
+        };
         if identity_changed
-            || dimension != self.dimension
+            || dimension_changed
             || self.list.rows[self.index].released != self.released
         {
             self.list.bind_guest(self.index);
@@ -678,6 +679,56 @@ mod tests {
             );
             assert_eq!(list.uuid_index(guest.uuid), Some(index));
         }
+    }
+
+    thread_local! {
+        static KEY_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    fn counted_key(name: &str) -> mod_api::DimensionKey {
+        KEY_CALLS.with(|calls| calls.set(calls.get() + 1));
+        match name {
+            "minecraft:the_nether" => mod_api::DimensionKey::NETHER,
+            "minecraft:the_end" => mod_api::DimensionKey::END,
+            _ => mod_api::DimensionKey::OVERWORLD,
+        }
+    }
+
+    /// An edit that leaves a guest's dimension name as it was does not resolve the name to a key
+    /// (every edit of every player would), and one that changes it rebinds the guest's residency.
+    #[test]
+    fn an_edit_resolves_the_dimension_only_when_the_name_changed() {
+        let journal = crate::join_seq::residency::Journal::default();
+        let mut list = GuestList::default();
+        list.extend((0..4_u32).map(guest));
+        list.bind_residency(&journal, counted_key);
+        let owner =
+            |list: &GuestList, i: usize| list[i].residency.location().unwrap().owner.dimension;
+        assert!((0..4).all(|i| owner(&list, i) == mod_api::DimensionKey::OVERWORLD));
+
+        KEY_CALLS.with(|calls| calls.set(0));
+        list.update_all(|g| g.position[0] += 1.0);
+        list.update(3, |g| g.dimension = "minecraft:overworld".into());
+        assert_eq!(KEY_CALLS.with(std::cell::Cell::get), 0);
+
+        list.update(2, |g| g.dimension = "minecraft:the_nether".into());
+        assert_eq!(owner(&list, 2), mod_api::DimensionKey::NETHER);
+        assert!(
+            [0, 1, 3]
+                .into_iter()
+                .all(|i| owner(&list, i) == mod_api::DimensionKey::OVERWORLD)
+        );
+
+        // The same name again, from new text: no key is worked out.
+        KEY_CALLS.with(|calls| calls.set(0));
+        list.update(2, |g| {
+            g.dimension = String::from("minecraft:the_nether").into()
+        });
+        assert_eq!(KEY_CALLS.with(std::cell::Cell::get), 0);
+        assert_eq!(owner(&list, 2), mod_api::DimensionKey::NETHER);
+
+        list.update(2, |g| g.dimension = "minecraft:the_end".into());
+        assert_eq!(owner(&list, 2), mod_api::DimensionKey::END);
+        check(&list);
     }
 
     #[test]
