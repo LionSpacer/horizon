@@ -2365,7 +2365,7 @@ impl Game<'_> {
 }
 
 /// What the console logs for a failed line of a secret root, in place of the parser's text.
-pub(super) const SECRET_INPUT_FAILED: &str =
+pub(in crate::game) const SECRET_INPUT_FAILED: &str =
     "The command failed; its text is not logged (secret input)";
 
 impl Game<'_> {

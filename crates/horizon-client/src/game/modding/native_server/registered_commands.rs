@@ -51,10 +51,15 @@ impl NativeCommandState {
     /// Whether `line`'s root has a secret usage (`Command::secret_input`): its text is not
     /// echoed into the log.
     pub(in crate::game) fn secret(&self, line: &str) -> bool {
-        let name = line.trim_start().split(' ').next().unwrap_or_default();
-        self.registered
-            .as_ref()
-            .is_some_and(|commands| commands.secret.contains(name))
+        // The dispatcher reads a root up to a space, a console line splits at any whitespace: a
+        // line whose separator the dispatcher refuses fails with the typed text in its answer, so
+        // either reading of the first word marks the line.
+        let line = line.trim_start();
+        let by_space = line.split(' ').next().unwrap_or_default();
+        let by_any = line.split(char::is_whitespace).next().unwrap_or_default();
+        self.registered.as_ref().is_some_and(|commands| {
+            commands.secret.contains(by_space) || commands.secret.contains(by_any)
+        })
     }
 
     /// The text a player below the level of `line`'s root is answered with, when a usage of that
@@ -186,35 +191,39 @@ fn root_of(usage: &str) -> &str {
 }
 
 /// `usages` with each alias (`Command::alias`) added as a usage of its own, the same words after
-/// the alias as after the root, and the alias to root pairs asked for. The first root to claim
-/// a word wins: an alias another command's root or an earlier alias already uses is left out and
-/// logged. The tree then drops one vanilla has.
+/// the alias as after the root, and the alias to root pairs asked for. An alias named by any
+/// usage of a root counts for the whole root: every usage of the root gets a copy. The first root
+/// to claim a word wins: an alias another command's root or an earlier alias already uses is left
+/// out and logged. The tree then drops one vanilla has.
 fn expand_aliases(usages: Vec<mod_api::Command>) -> (Vec<mod_api::Command>, Vec<(String, String)>) {
     let roots: HashSet<String> = usages
         .iter()
         .map(|u| root_of(&u.usage).to_owned())
         .collect();
     let mut taken = HashSet::new();
-    let mut asked = Vec::new();
-    let mut out = Vec::with_capacity(usages.len());
-    let mut extra = Vec::new();
-    for usage in usages {
-        let root = root_of(&usage.usage).to_owned();
+    let mut asked: Vec<(String, String)> = Vec::new();
+    for usage in &usages {
+        let root = root_of(&usage.usage);
         for alias in &usage.aliases {
-            let known = asked
-                .iter()
-                .any(|(a, t): &(String, String)| a == alias && *t == root);
-            if known {
-                // The same alias on another usage of the root: its usage follows too.
-            } else if alias == &root || roots.contains(alias) || !taken.insert(alias.clone()) {
+            if asked.iter().any(|(a, r)| a == alias && r == root) {
+                // The same alias on another usage of the root.
+                continue;
+            }
+            if alias == root || roots.contains(alias) || !taken.insert(alias.clone()) {
                 log::warn!(
                     "Horizon: a native mod's alias was left out: `{alias}` for `{root}` is taken"
                 );
                 continue;
-            } else {
-                asked.push((alias.clone(), root.clone()));
             }
-            let rest = usage.usage.trim_start()[root.len()..].to_owned();
+            asked.push((alias.clone(), root.to_owned()));
+        }
+    }
+    let mut out = Vec::with_capacity(usages.len());
+    let mut extra = Vec::new();
+    for usage in usages {
+        let root = root_of(&usage.usage).to_owned();
+        let rest = usage.usage.trim_start()[root.len()..].to_owned();
+        for (alias, _) in asked.iter().filter(|(_, r)| *r == root) {
             let mut copy = usage.clone();
             copy.usage = format!("{alias}{rest}");
             copy.aliases = Vec::new();
@@ -510,6 +519,23 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_on_one_usage_counts_for_the_whole_root() {
+        let usages = vec![
+            mod_api::Command::new("tool use").alias("t"),
+            mod_api::Command::op("tool reload", 2),
+            mod_api::Command::new("other"),
+        ];
+        let (expanded, asked) = expand_aliases(usages);
+        let words: Vec<&str> = expanded.iter().map(|u| u.usage.as_str()).collect();
+        assert_eq!(
+            words,
+            ["tool use", "tool reload", "other", "t use", "t reload"]
+        );
+        assert_eq!(expanded[4].level, 2);
+        assert_eq!(asked, [("t".to_owned(), "tool".to_owned())]);
+    }
+
+    #[test]
     fn a_secret_usage_marks_its_root_and_the_state_answers_for_a_line() {
         let usages = [
             mod_api::Command::op("key set <k:word>", 4).secret_input(),
@@ -529,6 +555,9 @@ mod tests {
             ..NativeCommandState::default()
         };
         assert!(state.secret("key set abc"));
+        // A tab or a leading space does not hide the root from the check.
+        assert!(state.secret("key\tset abc"));
+        assert!(state.secret("  key set abc"));
         assert!(!state.secret("plain"));
         assert!(!state.secret("other"));
     }

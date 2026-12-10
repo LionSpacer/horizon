@@ -2227,7 +2227,7 @@ impl Game<'_> {
     /// without `state` the commands that need the tick loop's own state (`horizon-report`,
     /// `horizon-trace`) answer that they cannot run. True when the line was taken.
     /// This is `DedicatedServer.handleConsoleInputs` for one line.
-    fn console_builtin(
+    pub(in crate::game) fn console_builtin(
         &mut self,
         state: Option<&mut ServerState>,
         lists: &Arc<Mutex<Lists>>,
@@ -2467,7 +2467,17 @@ impl Game<'_> {
                 // A command a native mod registered goes to the mods first,
                 // looked up by the same first word the match above read.
                 if !self.perform_native_console_command(line.trim()) {
-                    self.as_console_in_overworld(|g| g.run_command(line));
+                    let ran = self.as_console_in_overworld(|g| g.run_command(line));
+                    // A line of a secret root (`Command::secret_input`) the dispatcher refuses
+                    // before it reaches the mods (a tab for a space) fails with the typed text in
+                    // its answer: logged as the mods' own failure is, without it.
+                    if !ran
+                        && self.native_commands.secret(line)
+                        && let Some(captured) = self.chat_capture.as_mut()
+                    {
+                        captured.clear();
+                        captured.push(Text::literal(super::native_server::SECRET_INPUT_FAILED));
+                    }
                 }
                 // The dispatcher's `sendSuccess(..., true)` told the operators already
                 // (`broadcast_to_admins`): the console only logs its lines.
