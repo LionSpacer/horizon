@@ -92,7 +92,8 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return false;
         };
-        host.hub.resend_own_profile(player.uuid()) && host.hub.resend_own_respawn(player.uuid(), sea_level)
+        host.hub.resend_own_profile(player.uuid())
+            && host.hub.resend_own_respawn(player.uuid(), sea_level)
     }
 
     /// Sends the player to every other player again (`Hub::refresh_player`).
