@@ -1154,6 +1154,23 @@ impl Game<'_> {
         }
     }
 }
+
+/// Whether a guest is in the level, loaded, alive and within `reach` of `center` (feet).
+fn wind_in_reach(
+    hub: &horizon_client::lan::hub::Hub,
+    g: &horizon_client::lan::guest::Guest,
+    center: [f64; 3],
+    reach: f64,
+) -> bool {
+    hub.here(g)
+        && g.loaded
+        && !g.dead
+        && (0..3)
+            .map(|k| (g.position[k] - center[k]).powi(2))
+            .sum::<f64>()
+            <= reach * reach
+}
+
 #[cfg(test)]
 #[path = "tests/wind_charged_tests.rs"]
 mod wind_charged_tests;
@@ -1303,20 +1320,4 @@ mod tests {
             }
         });
     }
-}
-
-/// Whether a guest is in the level, loaded, alive and within `reach` of `center` (feet).
-fn wind_in_reach(
-    hub: &horizon_client::lan::hub::Hub,
-    g: &horizon_client::lan::guest::Guest,
-    center: [f64; 3],
-    reach: f64,
-) -> bool {
-    hub.here(g)
-        && g.loaded
-        && !g.dead
-        && (0..3)
-            .map(|k| (g.position[k] - center[k]).powi(2))
-            .sum::<f64>()
-            <= reach * reach
 }
