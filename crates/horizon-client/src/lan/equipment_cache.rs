@@ -234,7 +234,9 @@ mod tests {
         let strict = |stack: &ItemStack| {
             network_stack(
                 &|_| 5,
-                &|registry, name| (registry == "minecraft:enchantment").then(|| name.len() as i32),
+                &|registry, name| {
+                    (registry == "minecraft:enchantment").then_some(name.len() as i32)
+                },
                 stack,
             )
         };
