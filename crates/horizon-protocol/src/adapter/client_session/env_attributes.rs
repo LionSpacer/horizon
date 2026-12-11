@@ -217,6 +217,7 @@ fn colour(tag: &Tag) -> Option<i32> {
                 let v = match part {
                     Tag::Float(bits) => f32::from_bits(*bits) as f64,
                     Tag::Double(bits) => f64::from_bits(*bits),
+                    Tag::Int(v) => *v as f64,
                     _ => return None,
                 };
                 rgb = (rgb << 8) | (v.clamp(0.0, 1.0) * 255.0).round() as i32;
@@ -279,11 +280,11 @@ fn old_effects(data: &mut Tag) -> bool {
     }
     for field in EFFECT_COLOURS {
         let key = JavaString::from(*field);
-        if let Some(tag @ (Tag::String(_) | Tag::List(_))) = effects.get(&key) {
-            if let Some(v) = colour(tag) {
-                effects.insert(key, Tag::Int(v));
-                changed = true;
-            }
+        if let Some(tag @ (Tag::String(_) | Tag::List(_))) = effects.get(&key)
+            && let Some(v) = colour(tag)
+        {
+            effects.insert(key, Tag::Int(v));
+            changed = true;
         }
     }
     changed
@@ -306,9 +307,6 @@ fn flag(data: &Tag, name: &str, default: bool) -> bool {
 /// `visual/cloud_height` (192.33 in its overworld), rounded.
 /// Whether anything changed (nothing where the entry already names them).
 fn old_dimension_type(version: ServerVersion, data: &mut Tag) -> bool {
-    if data.get("ultrawarm").is_some() {
-        return false;
-    }
     let bed_works = match attribute_value(data, "gameplay/bed_rule") {
         Some(rule) => !matches!(rule.get("destroy_on_use"), Some(Tag::Byte(v)) if *v != 0),
         None => true,
@@ -350,23 +348,32 @@ fn old_dimension_type(version: ServerVersion, data: &mut Tag) -> bool {
     let Tag::Compound(root) = data else {
         return false;
     };
+    let mut changed = false;
     for (field, value) in fields {
-        root.insert(field.into(), Tag::Byte(value as i8));
+        let key = JavaString::from(field);
+        if !root.contains_key(&key) {
+            root.insert(key, Tag::Byte(value as i8));
+            changed = true;
+        }
     }
-    root.entry(JavaString::from("effects"))
-        .or_insert_with(|| Tag::String(effects.into()));
+    if !root.contains_key(&JavaString::from("effects")) {
+        root.insert("effects".into(), Tag::String(effects.into()));
+        changed = true;
+    }
     if let Some(height) = cloud_height
         && !root.contains_key(&JavaString::from("cloud_height"))
     {
         root.insert("cloud_height".into(), Tag::Int(height.round() as i32));
+        changed = true;
     }
     if fixed && !root.contains_key(&JavaString::from("fixed_time")) {
         root.insert(
             "fixed_time".into(),
             Tag::Long(if nether { 18000 } else { 6000 }),
         );
+        changed = true;
     }
-    true
+    changed
 }
 
 #[cfg(test)]
@@ -889,6 +896,24 @@ mod tests {
         for version in [ServerVersion::V1_21_5, ServerVersion::V1_21_4] {
             assert_eq!(cloud(version, default.clone()), None);
         }
+    }
+
+    #[test]
+    fn a_colour_as_three_ints_becomes_a_number() {
+        assert_eq!(
+            colour(&Tag::List(vec![Tag::Int(1), Tag::Int(0), Tag::Int(0)])),
+            Some(0xff0000)
+        );
+    }
+
+    #[test]
+    fn a_dimension_type_keeping_ultrawarm_gets_its_other_old_fields() {
+        let mut dim = Tag::compound([("ultrawarm", Tag::Byte(1))]);
+        assert!(old_dimension_type(ServerVersion::V1_21_10, &mut dim));
+        assert_eq!(dim.get("ultrawarm"), Some(&Tag::Byte(1)));
+        assert_eq!(dim.get("natural"), Some(&Tag::Byte(0)));
+        assert_eq!(dim.get("has_raids"), Some(&Tag::Byte(1)));
+        assert_eq!(dim.get("effects"), Some(&s("minecraft:overworld")));
     }
 
     #[test]
