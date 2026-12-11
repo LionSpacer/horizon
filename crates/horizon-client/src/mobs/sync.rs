@@ -64,6 +64,11 @@ pub fn assign_pose(m: &mut Mob, id: u8) -> bool {
         | Species::Ocelot
         | Species::Goat => {
             set_pose(m, id);
+            // A warden's or breeze's own handler turns a pose outside its set into Standing:
+            // the stored id follows, so the box and the readback agree with it.
+            if matches!(m.species(), Species::Warden | Species::Breeze) {
+                m.extra.pose = pose_id(m);
+            }
             true
         }
         _ => false,

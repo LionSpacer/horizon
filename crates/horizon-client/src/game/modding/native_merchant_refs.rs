@@ -61,6 +61,13 @@ impl Game<'_> {
             name: None,
         };
         let title = horizon_client::lan::data::component_nbt(&title.component());
+        // A title the client could not read (a string past 65535 bytes) is refused before any
+        // window opens.
+        if horizon_protocol::buf::check_network_nbt(&title).is_err() {
+            return Err(OpenMerchantError::Title(
+                mod_api::text::TextFormError::Malformed,
+            ));
+        }
         Ok(self.lan_open_merchant_titled(conn, state, Some(title)))
     }
 

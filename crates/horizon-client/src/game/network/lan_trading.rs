@@ -639,7 +639,14 @@ impl Game<'_> {
                 [menu.slots[0], menu.slots[1]] = slots;
             }
         }
-        if selected {
+        // An index past the offers the window opened with selects nothing the mods should hear of.
+        let listed = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.play.get(&conn))
+            .and_then(|p| p.merchant.as_ref())
+            .is_some_and(|m| index < m.merchant.session.offers.len());
+        if selected && listed {
             let open = self
                 .lan
                 .as_ref()

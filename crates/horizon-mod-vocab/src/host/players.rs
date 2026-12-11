@@ -1806,9 +1806,8 @@ pub trait PlayersBackendMut {
     /// a skin: Mojang's base64 value and its signature, which the client
     /// checks on an online-mode server), replacing one of the same name.
     /// Other players see it once the player is sent to them again
-    /// (`player_refresh`); a fake player (`Host::fake_player`) takes the property too (the
-    /// profile it keeps, `player_refresh` still refuses it). False for a stale or
-    /// unavailable player, an empty name, a name, value or signature longer than the
+    /// (`player_refresh`). False for a stale or unavailable player, a fake
+    /// player, an empty name, a name, value or signature longer than the
     /// protocol allows (64, 32767 and 1024 UTF-16 code units, so a character past
     /// the basic plane counts twice), and a name the profile does not have yet
     /// when it already holds 16 properties (replacing one of its own names

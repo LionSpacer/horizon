@@ -499,7 +499,17 @@ impl Game<'_> {
         slot: usize,
     ) -> Option<&mut Option<ItemStack>> {
         let backing = self.menu_slot_backing(menu, slot)?;
-        let guests = &mut self.lan.as_mut()?.hub.guests;
+        let host = self.lan.as_mut()?;
+        // A player view mirrors another player's storage and refreshes from it: a write to the
+        // mirror would be lost or, for a take, duplicate the stack. Reads still work.
+        if host
+            .hub
+            .view_of_player(menu.fields().player.uuid())
+            .is_some()
+        {
+            return None;
+        }
+        let guests = &mut host.hub.guests;
         let index = guests.iter().position(|g| {
             g.placed
                 && g.uuid == menu.fields().player.uuid()

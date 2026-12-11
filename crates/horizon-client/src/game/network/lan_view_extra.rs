@@ -167,6 +167,13 @@ impl Game<'_> {
             .ok()
             .and_then(station_slot_at)
             .filter(|&s| s < own);
+        // A drag starts afresh: one left open by a closed or replaced view is not continued.
+        if p.input == 5
+            && p.button & 3 == 0
+            && let Some(menu) = self.lan.as_mut().and_then(|h| h.menus.get_mut(&viewer))
+        {
+            menu.view_drag = false;
+        }
         let dragging = self
             .lan
             .as_ref()

@@ -88,12 +88,11 @@ impl Game<'_> {
         kind: &str,
         nbt: &Compound,
     ) -> Option<Direction> {
-        let value = |key: &str| match nbt.get(&JavaString::from(key)) {
-            Some(Tag::Byte(v)) => i64::from(*v),
-            Some(Tag::Short(v)) => i64::from(*v as i8),
-            Some(Tag::Int(v)) => i64::from(*v as i8),
-            Some(Tag::Long(v)) => i64::from(*v as i8),
-            _ => 0,
+        // The loader's numeric reading (any number tag, a float cut to its integer), narrowed to
+        // a byte as `getByteOr` does.
+        let value = |key: &str| {
+            horizon_client_core::nbt_value::number(nbt.get(&JavaString::from(key)))
+                .map_or(0, |v| i64::from(v as i8))
         };
         match kind {
             "minecraft:item_frame" | "minecraft:glow_item_frame" => {

@@ -387,7 +387,7 @@ impl Game<'_> {
             }
             self.lan_station_combined(conn, actor, &mut gs, anvil_craft.as_ref());
             if let Some(button) = gs.menu.enchant_button.take() {
-                self.lan_enchant(owner.unwrap_or(gi), &mut gs, button);
+                self.lan_enchant(gi, owner.unwrap_or(gi), &mut gs, button);
             }
             if std::mem::take(&mut gs.menu.enchant_changed) {
                 self.lan_enchant_offers(owner.unwrap_or(gi), &mut gs);
@@ -721,14 +721,16 @@ impl Game<'_> {
     /// `EnchantmentMenu.clickMenuButton`'s `access.execute`: the item gets
     /// the offer's enchantments, the guest pays its levels and lapis and
     /// gets a new seed, the table sounds, and the offers are made again.
-    fn lan_enchant(&mut self, gi: usize, gs: &mut GuestStation, button: usize) {
+    /// `gi` is the player who clicks and pays; `seed_gi` owns the table's offers, so their seed
+    /// is the one the offers were made with (the same player, unless a view lets another click).
+    fn lan_enchant(&mut self, gi: usize, seed_gi: usize, gs: &mut GuestStation, button: usize) {
         let Some(item) = gs.menu.slot(0).cloned() else {
             return;
         };
         let Some((seed, creative, conn, uuid, entity_id, name)) = self.lan.as_ref().map(|host| {
             let g = &host.hub.guests[gi];
             (
-                g.xp_seed,
+                host.hub.guests[seed_gi].xp_seed,
                 g.creative(),
                 g.conn,
                 g.uuid,
@@ -768,7 +770,9 @@ impl Game<'_> {
         if let Some(host) = self.lan.as_mut() {
             {
                 let value = new_seed;
-                host.hub.guests.update(gi, |guest| guest.xp_seed = value);
+                host.hub
+                    .guests
+                    .update(seed_gi, |guest| guest.xp_seed = value);
             }
         }
         let env = self.menu_env();
@@ -781,7 +785,7 @@ impl Game<'_> {
             gs.menu.set_slot(&env, 1, lapis.filter(|l| l.count > 0));
         }
         gs.menu.enchant_changed = false;
-        self.lan_enchant_offers(gi, gs);
+        self.lan_enchant_offers(seed_gi, gs);
         let pitch = self.world.random.next_float() * 0.1 + 0.9;
         let at = gs.pos.map(|v| f64::from(v) + 0.5);
         self.audio.play(
