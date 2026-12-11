@@ -1492,6 +1492,29 @@ fn global_level_event_position(pos: [i32; 3], player: [f64; 3], same_level: bool
     [block.x, block.y, block.z]
 }
 
+/// A native mod's menu applies no click itself, so it keeps the drag the client reports (start,
+/// slots added, end) only to tell `inventory_drag` which slots it covered. Mirrors the start,
+/// add and end steps of `QUICK_CRAFT` without the rules a mod menu does not have.
+fn track_native_drag(menu: &mut Menu, p: &play::ContainerClick) {
+    if p.input != 5 {
+        menu.drag = None;
+        return;
+    }
+    let (stage, kind) = (p.button & 3, ((p.button >> 2) & 3) as u8);
+    match stage {
+        0 => menu.drag = (kind <= 2).then_some((kind, Vec::new())),
+        1 => {
+            if let (Some((_, slots)), Ok(i)) = (menu.drag.as_mut(), usize::try_from(p.slot))
+                && i < menu.size + 36
+                && !slots.contains(&i)
+            {
+                slots.push(i);
+            }
+        }
+        _ => menu.drag = None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{next_sound_seed, within_range};
@@ -1523,28 +1546,5 @@ mod tests {
         assert!(!within_range(at, at_radius, 16.0));
         assert!(within_range(at, [at[0] + 15.99, at[1], at[2]], 16.0));
         assert!(within_range(at, at, 16.0));
-    }
-}
-
-/// A native mod's menu applies no click itself, so it keeps the drag the client reports (start,
-/// slots added, end) only to tell `inventory_drag` which slots it covered. Mirrors the start,
-/// add and end steps of `QUICK_CRAFT` without the rules a mod menu does not have.
-fn track_native_drag(menu: &mut Menu, p: &play::ContainerClick) {
-    if p.input != 5 {
-        menu.drag = None;
-        return;
-    }
-    let (stage, kind) = (p.button & 3, ((p.button >> 2) & 3) as u8);
-    match stage {
-        0 => menu.drag = (kind <= 2).then_some((kind, Vec::new())),
-        1 => {
-            if let (Some((_, slots)), Ok(i)) = (menu.drag.as_mut(), usize::try_from(p.slot))
-                && i < menu.size + 36
-                && !slots.contains(&i)
-            {
-                slots.push(i);
-            }
-        }
-        _ => menu.drag = None,
     }
 }

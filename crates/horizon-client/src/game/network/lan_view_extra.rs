@@ -360,7 +360,10 @@ impl Game<'_> {
                     taken,
                 );
             }
-            self.award_furnace_recipes(pos, at);
+            let recipes = self.award_furnace_recipes(pos, at);
+            if !recipes.is_empty() {
+                self.as_guest(viewer, |g| g.award_furnace_used_recipes(pos, &recipes));
+            }
         }
         if changed.iter().any(|&s| s < items.len()) {
             self.container_changed(pos);
