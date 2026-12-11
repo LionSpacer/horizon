@@ -43,44 +43,65 @@ fn rule_body(
 
 impl Game<'_> {
     /// The tick's ruling on the packets a player's sender staged (see the module).
+    ///
+    /// A guest's packets are taken only when its turn comes, so a packet a hook sends to a guest
+    /// who has not been ruled yet is ruled with that guest's own. One sent to a guest who was ruled
+    /// already starts a new round; rounds are capped, and what is left waits for the next tick.
     pub(in crate::game) fn rule_outgoing_packets(&mut self) {
-        let listened = mod_api::__private::listened(mod_api::HookId::ServerPacket);
-        let Some(host) = self.lan.as_ref() else {
-            return;
-        };
-        let mut jobs = Vec::new();
-        for g in host.hub.guests.iter().filter(|g| g.sender.staging()) {
-            let staged = g.sender.take_staged();
-            if listened && !staged.is_empty() {
-                jobs.push((g.conn, g.uuid, staged));
-            } else {
-                // Nobody listens any more: they go out as they were.
-                g.sender
-                    .release_ruled(staged.into_iter().map(|body| (body, Ruling::Keep)));
+        const ROUNDS: usize = 4;
+        for _ in 0..ROUNDS {
+            let listened = mod_api::__private::listened(mod_api::HookId::ServerPacket);
+            let Some(host) = self.lan.as_ref() else {
+                return;
+            };
+            let staging: Vec<(u32, u128)> = host
+                .hub
+                .guests
+                .iter()
+                .filter(|g| g.sender.staging())
+                .map(|g| (g.conn, g.uuid))
+                .collect();
+            if staging.is_empty() {
+                return;
             }
-        }
-        for (conn, player, staged) in jobs {
-            let mut rulings = Vec::with_capacity(staged.len());
-            let ruled = self.as_guest(conn, |game| {
-                for body in &staged {
-                    let from_mod = body.is_from_mod();
-                    rulings.push(rule_body(
-                        body,
-                        from_mod,
-                        |id, view, from_mod, bytes, canceled| {
-                            game.native_server_packet(player, id, view, from_mod, bytes, canceled);
-                        },
-                    ));
+            for (conn, player) in staging {
+                let Some(host) = self.lan.as_ref() else {
+                    return;
+                };
+                let Some(g) = host.hub.guest(conn) else {
+                    continue;
+                };
+                let staged = g.sender.take_staged();
+                if !listened || staged.is_empty() {
+                    // Nobody listens any more: they go out as they were.
+                    g.sender
+                        .release_ruled(staged.into_iter().map(|body| (body, Ruling::Keep)));
+                    continue;
                 }
-            });
-            // A player who left meanwhile keeps nothing: the packets go out as they were.
-            if ruled.is_none() {
-                rulings = vec![Ruling::Keep; staged.len()];
-            }
-            if let Some(host) = self.lan.as_ref()
-                && let Some(g) = host.hub.guest(conn)
-            {
-                g.sender.release_ruled(staged.into_iter().zip(rulings));
+                let mut rulings = Vec::with_capacity(staged.len());
+                let ruled = self.as_guest(conn, |game| {
+                    for body in &staged {
+                        let from_mod = body.is_from_mod();
+                        rulings.push(rule_body(
+                            body,
+                            from_mod,
+                            |id, view, from_mod, bytes, canceled| {
+                                game.native_server_packet(
+                                    player, id, view, from_mod, bytes, canceled,
+                                );
+                            },
+                        ));
+                    }
+                });
+                // A player who left meanwhile keeps nothing: the packets go out as they were.
+                if ruled.is_none() {
+                    rulings = vec![Ruling::Keep; staged.len()];
+                }
+                if let Some(host) = self.lan.as_ref()
+                    && let Some(g) = host.hub.guest(conn)
+                {
+                    g.sender.release_ruled(staged.into_iter().zip(rulings));
+                }
             }
         }
     }

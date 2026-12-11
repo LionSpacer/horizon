@@ -1,8 +1,8 @@
 //! The clientbound play packet ids mods rule on (`server_packet`), for every connection: one set for
-//! the server, counted per id so mods can watch the same id and each stop on its own. A packet of
+//! the server, kept per owner so mods can watch the same id and each stop on its own. A packet of
 //! an id nobody watches is never held. With nothing watched a send reads one relaxed atomic.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -10,20 +10,27 @@ use std::{
 };
 
 static ANY: AtomicBool = AtomicBool::new(false);
-static IDS: Mutex<Option<HashMap<i32, u32>>> = Mutex::new(None);
+/// The ids each owner (a mod's id) watches; an id is watched while any owner has it.
+static IDS: Mutex<Option<HashMap<String, HashSet<i32>>>> = Mutex::new(None);
 
-/// Start (`on`) or stop watching each of `ids`.
+/// Start (`on`) or stop watching each of `ids`, for no particular owner.
 pub fn watch(ids: &[i32], on: bool) {
+    watch_for("", ids, on);
+}
+
+/// Start (`on`) or stop watching each of `ids` for `owner`. Turning off an id `owner` does not
+/// watch changes nothing, and so does turning one on twice; other owners' watches are untouched.
+pub fn watch_for(owner: &str, ids: &[i32], on: bool) {
     let mut guard = IDS.lock().unwrap_or_else(PoisonError::into_inner);
     let map = guard.get_or_insert_with(HashMap::new);
-    for &id in ids {
-        if on {
-            *map.entry(id).or_default() += 1;
-        } else if let Some(n) = map.get_mut(&id) {
-            *n -= 1;
-            if *n == 0 {
-                map.remove(&id);
-            }
+    if on {
+        map.entry(owner.to_owned()).or_default().extend(ids);
+    } else if let Some(set) = map.get_mut(owner) {
+        for id in ids {
+            set.remove(id);
+        }
+        if set.is_empty() {
+            map.remove(owner);
         }
     }
     ANY.store(!map.is_empty(), Ordering::Relaxed);
@@ -48,7 +55,7 @@ pub fn watched_body(body: &[u8]) -> bool {
     IDS.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .is_some_and(|map| map.contains_key(&id))
+        .is_some_and(|map| map.values().any(|ids| ids.contains(&id)))
 }
 
 /// Held by a test while it uses the process-wide registry, so tests in other modules that watch ids
@@ -68,12 +75,16 @@ mod tests {
         let _lock = test_lock();
         clear();
         assert!(!any() && !watched_body(&[5]));
-        watch(&[5, 6], true);
-        watch(&[5], true);
+        watch_for("a", &[5, 6], true);
+        watch_for("b", &[5], true);
         assert!(any() && watched_body(&[5, 1]) && watched_body(&[6]) && !watched_body(&[7]));
-        watch(&[5], false);
+        watch_for("b", &[5], false);
         assert!(watched_body(&[5]));
-        watch(&[5, 6], false);
+        // A mod that never watched id 5 cannot end another's watch, however often it tries.
+        watch_for("c", &[5], false);
+        watch_for("c", &[5], false);
+        assert!(watched_body(&[5]));
+        watch_for("a", &[5, 6], false);
         assert!(!any() && !watched_body(&[5]));
         clear();
     }

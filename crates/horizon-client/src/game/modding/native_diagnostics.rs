@@ -37,7 +37,8 @@ impl Game<'_> {
         if !self.is_logical_server() {
             return false;
         }
-        horizon_client::lan::outgoing_watch::watch(ids, on);
+        let owner = mod_api::content::crash::current_native_mod().unwrap_or_default();
+        horizon_client::lan::outgoing_watch::watch_for(owner, ids, on);
         true
     }
     /// The server stopped: packet counting and the mod's mob sampling go off, so they cannot carry

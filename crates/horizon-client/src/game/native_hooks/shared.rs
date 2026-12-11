@@ -3892,7 +3892,8 @@ pub(in crate::game) fn clientbound_body_view(id: i32, payload: &[u8]) -> ClientP
     let custom = (id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD)
         .then(|| {
             let mut reader = horizon_protocol::buf::Reader::new(payload);
-            let channel = reader.string(256).ok()?;
+            use horizon_protocol::buf::{Codec, Ident};
+            let channel = Ident::read(&mut reader).ok()?;
             Some(CustomPayload {
                 channel,
                 data: reader.rest().to_vec(),

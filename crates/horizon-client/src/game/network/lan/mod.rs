@@ -3204,11 +3204,12 @@ impl Game<'_> {
         drop(holding);
         self.flush_attachment_sync();
         self.flush_far_terrain();
+        // Sounds first, so a watched sound packet is ruled on in this tick too.
+        self.flush_native_sounds();
         self.rule_outgoing_packets();
         if let Some(host) = self.lan.as_ref() {
             lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
         }
-        self.flush_native_sounds();
         // `tick_server` resets the pass after all dimensions; outside a pass
         // the packet gate is per-tick.
         if self.level_pass.running.is_none() {

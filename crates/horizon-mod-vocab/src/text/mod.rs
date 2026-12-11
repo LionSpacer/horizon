@@ -240,11 +240,13 @@ impl Text {
     }
 
     /// The characters of this component and its children, with no styling, as Adventure's
-    /// `PlainTextComponentSerializer` writes them. A component's own content comes first, then
+    /// `PlainTextComponentSerializer` writes them, apart from translation placeholders (below). A component's own content comes first, then
     /// its children in order.
     ///
     /// A translation has no language file here: its `fallback` template is used with each `%s`
-    /// replaced by the plain text of the next argument, and without a fallback the key is used.
+    /// replaced by the plain text of the next argument, and without a fallback the key is used. Only a
+    /// plain `%s` is replaced: `%1$s` and `%%` stay as written, unlike `render`, so for those forms
+    /// the result is not what Adventure's serializer gives.
     /// A selector gives its pattern (it is not resolved), a keybind its key name; a score, an NBT
     /// path and an inline object give nothing, as they need the game's context to resolve.
     /// Styles, click and hover events are left out.

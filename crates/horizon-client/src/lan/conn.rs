@@ -924,26 +924,39 @@ impl PlayerSender {
         let ruled_len = out.len();
         let ruled_count = starts.len();
         starts.push(ruled_len);
-        let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(PoisonError::into_inner));
+        // The late list stays locked until staging has ended: a payload published meanwhile either
+        // is in this drain or sees staging off and goes out by itself, never parked behind it.
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        let late_now = std::mem::take(&mut *late);
         self.taken.store(0, Ordering::Relaxed);
         let mut rest = out;
         rest.append(&mut self.held());
+        self.deliver_in_order(rest, late_now, |at| match at.checked_sub(ruled_count) {
+            None => starts[at],
+            Some(after) => ruled_len + after,
+        });
+        // Only now: what a mod sent while it ruled stayed behind what it ruled on.
+        self.set_staging(false);
+        drop(late);
+    }
+    /// Hand `rest` over with each late payload between the packets sent before and after it: `place`
+    /// turns a payload's recorded position into an index of `rest`.
+    fn deliver_in_order(
+        &self,
+        mut rest: Vec<Body>,
+        late: Vec<LatePayload>,
+        place: impl Fn(usize) -> usize,
+    ) {
         // `late` is in sending order: each goes in right after the packets sent before it.
         let mut done = 0;
         for payload in late {
-            let at = match payload.at.checked_sub(ruled_count) {
-                None => starts[payload.at],
-                Some(after) => ruled_len + after,
-            };
-            let at = at.clamp(done, done + rest.len());
+            let at = place(payload.at).clamp(done, done + rest.len());
             let mut segment: Vec<Body> = rest.drain(..at - done).collect();
             done = at;
             self.deliver_bodies(&mut segment);
             self.publish_late(payload);
         }
         self.deliver_bodies(&mut rest);
-        // Only now: what a mod sent while it ruled stayed behind what it ruled on.
-        self.set_staging(false);
     }
     /// Hand `bodies` to the network thread, in order.
     fn deliver_bodies(&self, bodies: &mut Vec<Body>) {
@@ -986,10 +999,13 @@ impl PlayerSender {
     /// then close.
     pub fn disconnect(&self, reason: horizon_core::nbt::Tag) {
         self.payload_transport.close();
-        self.deliver_held();
-        let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(PoisonError::into_inner));
-        for payload in late {
-            self.publish_late(payload);
+        {
+            // What was held and the payloads parked behind it, in the order they were sent.
+            let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+            let late_now = std::mem::take(&mut *late);
+            let held = std::mem::take(&mut *self.held());
+            let taken = self.taken.swap(0, Ordering::Relaxed);
+            self.deliver_in_order(held, late_now, |at| at.saturating_sub(taken));
         }
         match &self.to {
             To::Disabled => {}
@@ -1039,23 +1055,27 @@ impl PreparedPayload {
         let To::Pool(outbox, _) = &self.sender.to else {
             unreachable!()
         };
-        if self.sender.staging() {
-            // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
-            if !outbox.alive() {
-                return Err(PayloadSendError::Disconnected);
-            }
-            let bytes = self.bytes.take().expect("prepared bytes");
-            let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
-            self.sender
+        {
+            // Under the late list's lock, which `release_ruled` keeps until staging has ended.
+            let mut late = self
+                .sender
                 .late
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(LatePayload {
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.sender.staging() {
+                // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
+                if !outbox.alive() {
+                    return Err(PayloadSendError::Disconnected);
+                }
+                let bytes = self.bytes.take().expect("prepared bytes");
+                let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
+                late.push(LatePayload {
                     at,
                     bytes,
                     cost: self.cost,
                 });
-            return Ok(());
+                return Ok(());
+            }
         }
         self.sender.deliver_held();
         let bytes = self.bytes.take().expect("prepared bytes");

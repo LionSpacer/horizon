@@ -4,8 +4,8 @@
 pub trait Hooks {
     /// A play packet a player's client sent, heard right after `serverbound_packet` for the same
     /// packet and only when a mod listens to this hook, with its bytes: `player` is the sender's
-    /// UUID, `packet` the same read-only `ClientPacket` view `serverbound_packet` gets (the protocol type id, and for a custom payload its channel and bytes) and `body` its bytes after the id, as the client
-    /// wrote them, in the wire format of the protocol version the server speaks. Edit `body` and
+    /// UUID, `packet` the same read-only `ClientPacket` view `serverbound_packet` gets (the protocol type id, and for a custom payload its channel and bytes) and `body` its bytes after the id, as the server
+    /// re-encodes the decoded packet (equal in meaning to what the client wrote, not always byte for byte: a boolean sent as 2 reads back as 1), in the wire format of the protocol version the server speaks. Edit `body` and
     /// the server handles the changed packet under the same id; a body that does not decode as that
     /// packet type drops it, as a cancel does. Set `canceled` and the packet is dropped. A packet
     /// `serverbound_packet` cancelled is not offered. Server-side, for every player of the world

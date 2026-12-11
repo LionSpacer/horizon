@@ -94,7 +94,7 @@ pub trait PlayersServerHost {
         view: Option<u32>,
     ) -> Result<(), TerrainViewError>;
     /// Side: server.
-    /// Whether `uuid` has an entry on the dedicated server's whitelist (`white-list.json`), read
+    /// Whether `uuid` has an entry on the dedicated server's whitelist (`whitelist.json`), read
     /// live (Bukkit's `OfflinePlayer.isWhitelisted`). It answers for the entry, not the gate: an
     /// unlisted player is false even while the whitelist is off, and an entry stays true even when
     /// the whitelist is off. False on a client, on an integrated server and anywhere no server list

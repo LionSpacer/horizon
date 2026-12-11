@@ -7,7 +7,8 @@ pub trait Hooks {
     /// `/pardon-ip`, the management protocol, the chat filter and the anticheat. A `clear` says one removal for
     /// each entry. Heard at the start of the next server tick, in the order the lists changed; a change made
     /// before the first tick a mod listens is not heard. At most 4096 changes wait between two ticks, the oldest
-    /// are dropped with no notice. Server-side.
+    /// are dropped with no notice. A ban that merely runs out is not reported as a removal (the list drops it
+    /// when next asked): track expiry with the `expires` field of `BanRecord`. Server-side.
     #[hook(
         side = "server",
         contract = "listen",
