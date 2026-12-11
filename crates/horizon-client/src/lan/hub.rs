@@ -3961,6 +3961,13 @@ impl Hub {
         level.range_percent = Some(self.entity_range_percent);
         if !disguise_dirty.is_empty() {
             level.repair(&disguise_dirty, &mut viewers);
+            // An entity of another dimension keeps its mark until that dimension's pass.
+            self.disguise_dirty.extend(
+                disguise_dirty
+                    .iter()
+                    .copied()
+                    .filter(|u| !entities.iter().any(|e| e.uuid == *u)),
+            );
         }
         let (types, sync) = (&mut self.entity_types, &self.sync);
         level.tick(&entities, &self.riding, &mut viewers, |kind| {
