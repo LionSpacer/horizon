@@ -3840,9 +3840,6 @@ fn the_own_respawn_for_a_skin_names_the_level_the_player_is_in() {
     assert_eq!(named.as_deref(), Some("minecraft:the_nether"));
 }
 
-/// A skin applied right after login, while the client is still loading its level, sends no Respawn (the
-/// vanilla client would drop its chunks and wait in "Loading terrain" for good).
-
 /// The permission level before a player has a handle: a connected guest's record, else the ops list.
 #[test]
 fn the_permission_level_is_known_before_the_player_is_placed() {
