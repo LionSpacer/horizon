@@ -316,7 +316,7 @@ pub enum PlayerViewExtras {
     /// Both: the cursor at 45 and the crafting grid at 46 to 49.
     CursorAndCrafting,
     /// The cursor at 45 and the own slots of the workstation or furnace the target has open at
-    /// 46 to 49 (an anvil's two inputs and result, a smithing table's three and result, a
+    /// 46 on (46 to 53, then 5 to 8; an anvil's two inputs and result, a smithing table's three and result, a
     /// furnace's input, fuel and output...), in the menu's slot order. Shows nothing and takes
     /// no click while the target has none open.
     Workstation,

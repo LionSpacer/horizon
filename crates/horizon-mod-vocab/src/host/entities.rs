@@ -1258,10 +1258,11 @@ pub trait EntitiesBackendMut {
     /// get through the entity's data. Taken by the mobs that keep their pose in a field of their
     /// own: a warden's `Roaring`, `Sniffing`, `Emerging` and `Digging` (the rest stands), a
     /// breeze's `Shooting`, `Inhaling`, `LongJumping` and `Sliding` (the rest stands), and the
-    /// pose a frog, cat, ocelot or goat keeps; the pose is written as given and nothing else
-    /// changes, as vanilla's does. False for a player (its pose is derived again every tick), for
-    /// every kind whose pose follows from its state (a camel's sitting, a villager's sleeping)
-    /// and for a stale handle.
+    /// pose a frog, cat, ocelot or goat keeps; the pose goes through the mob's own pose
+    /// handler, so a warden's or breeze's pose outside its set stands again and a frog's pose
+    /// change starts or stops its animation states. False for a player (its pose is derived again
+    /// every tick), for every kind whose pose follows from its state (a camel's sitting, a
+    /// villager's sleeping) and for a stale handle.
     #[access(WorldOnly)]
     fn entity_set_pose(&mut self, entity: EntityRef, pose: Pose) -> bool;
     /// Side: server.

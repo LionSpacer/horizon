@@ -26,7 +26,6 @@ pub trait MenusServerHost {
         replace: MenuReplace,
     ) -> Result<Option<i32>, StackWriteError>;
     /// Side: server.
-    /// Side: server.
     /// Opens a menu showing another player's live storage, `kind` of `target`, titled `title`, to
     /// `viewer`, in place of the menu they had open (the window id, a new one each time;
     /// `replace` as for `open_menu`). The slots are the target's own: what a click moves is
@@ -61,7 +60,7 @@ pub trait MenusServerHost {
     /// a click that changes the target's grid clears their result until the game makes it again.
     /// `PlayerViewExtras::Workstation` shows the own slots of the anvil, grindstone, smithing
     /// table, stonecutter, loom, cartography table, enchanting table, beacon, furnace, blast
-    /// furnace or smoker the target has open at 46 to 49, inputs first, then the result, and
+    /// furnace or smoker the target has open from 46 on (46 to 53, then 5 to 8), inputs first, then the result, and
     /// follows it as the target changes it or opens another. A click on them is the game's
     /// workstation click with the viewer's inventory, cursor, levels and hooks (the viewer pays an
     /// anvil's levels and a shift click goes to the viewer's inventory), and the target's menu
@@ -154,7 +153,6 @@ pub trait MenusBackend {
     /// Carried (cursor) stack; outer None means unavailable.
     #[access(WorldOnly)]
     fn menu_carried(&self, menu: MenuRef) -> Option<Option<ItemStack>>;
-    /// Side: server.
     /// Side: server.
     /// Whose inventory the menu shows: the viewer's own inventory menu or ender chest, or
     /// another player's storage a mod opened with `open_player_view`. `None` for every other

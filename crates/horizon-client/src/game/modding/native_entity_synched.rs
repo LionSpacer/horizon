@@ -3,7 +3,7 @@
 //! polar bear (`entity_set_synched_state`). Both write the field the species' own AI writes, so
 //! its next tick and the clients' next sync read the new value.
 use super::{Game, commands::Target};
-use horizon_client::mobs::{Mob, Species, fox, panda, polar_bear, sniffer, villager};
+use horizon_client::mobs::{Mob, Species, allay, fox, panda, polar_bear, sniffer, villager};
 use mod_api::{EntityRef, Pose, SnifferState, SpellcasterSpell, SynchedState, SynchedValue};
 
 /// `Pose.id`, the number `Entity.DATA_POSE` carries.
@@ -59,7 +59,9 @@ fn write_state(m: &mut Mob, state: SynchedState, on: bool) -> bool {
         return false;
     }
     match state {
-        SynchedState::AllayDancing | SynchedState::VexCharging => m.extra.flag = on,
+        // `Allay.setDancing`: a NoAI or panicking allay keeps its state, as the vanilla setter does.
+        SynchedState::AllayDancing => allay::set_dancing(m, on),
+        SynchedState::VexCharging => m.extra.flag = on,
         SynchedState::PolarBearStanding => polar_bear::set_standing(m, on),
         SynchedState::CatLying | SynchedState::EndermanCreepy | SynchedState::WolfInterested => {
             m.extra.flag = on;

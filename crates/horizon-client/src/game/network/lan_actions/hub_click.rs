@@ -246,6 +246,10 @@ impl Game<'_> {
             return true;
         };
         host.hub.cancel_drag(conn, p.container);
+        // A canceled workstation-view drag must not leave the view's drag open.
+        if let Some(menu) = host.menus.get_mut(&conn) {
+            menu.view_drag = false;
+        }
         if p.container == 0 {
             if let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) {
                 host.hub.send_inventory(gi);
