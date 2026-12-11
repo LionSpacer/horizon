@@ -3824,6 +3824,17 @@ fn a_disguise_is_marked_when_it_changes() {
     assert!(hub.disguised_states([&e].into_iter()).is_empty());
 }
 
+/// A mark whose entity is not in this dimension's pass stays for the dimension that has it.
+#[test]
+fn a_disguise_mark_stays_until_its_own_dimension_handles_it() {
+    use crate::lan::entity::EntityState;
+    let mut here = EntityState::default();
+    here.reset(1, 7, "minecraft:zombie");
+    let kept = super::disguise::not_in(&[7, 9], &[&here]);
+    assert_eq!(kept, [9]);
+    assert!(super::disguise::not_in(&[7], &[&here]).is_empty());
+}
+
 /// `online_players_named` lists what `online_players` filtered by name lists, in the same order, for every name in
 /// any case, with the players not placed and the fake players left out, and for names nobody has.
 #[test]

@@ -106,6 +106,10 @@ impl Game<'_> {
             }
             None => None,
         };
+        // The receiver reads the owner as a string of at most 32767 UTF-16 units.
+        if target.encode_utf16().count() > 32767 {
+            return Err(View::TooLarge);
+        }
         let packet = C::SetScore(play::SetScore {
             owner: target.to_owned(),
             objective,

@@ -3962,12 +3962,8 @@ impl Hub {
         if !disguise_dirty.is_empty() {
             level.repair(&disguise_dirty, &mut viewers);
             // An entity of another dimension keeps its mark until that dimension's pass.
-            self.disguise_dirty.extend(
-                disguise_dirty
-                    .iter()
-                    .copied()
-                    .filter(|u| !entities.iter().any(|e| e.uuid == *u)),
-            );
+            self.disguise_dirty
+                .extend(disguise::not_in(&disguise_dirty, &entities));
         }
         let (types, sync) = (&mut self.entity_types, &self.sync);
         level.tick(&entities, &self.riding, &mut viewers, |kind| {

@@ -27,6 +27,16 @@ pub(super) fn as_kind(e: &EntityState, kind: &str) -> EntityState {
     d
 }
 
+/// The marked uuids of `dirty` that none of `entities` has: entities of another dimension, which
+/// keep their mark until that dimension's pass.
+pub(super) fn not_in(dirty: &[u128], entities: &[&EntityState]) -> Vec<u128> {
+    dirty
+        .iter()
+        .copied()
+        .filter(|u| !entities.iter().any(|e| e.uuid == *u))
+        .collect()
+}
+
 impl Hub {
     /// Shows the entity `uuid` as the type `kind` (its registry id), or as itself with `None`;
     /// whether that changed. The clients that track it are sent it again on the next pass.
