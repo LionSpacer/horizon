@@ -351,8 +351,8 @@ fn old_dimension_type(version: ServerVersion, data: &mut Tag) -> bool {
     let mut changed = false;
     for (field, value) in fields {
         let key = JavaString::from(field);
-        if !root.contains_key(&key) {
-            root.insert(key, Tag::Byte(value as i8));
+        if let std::collections::btree_map::Entry::Vacant(slot) = root.entry(key) {
+            slot.insert(Tag::Byte(value as i8));
             changed = true;
         }
     }
