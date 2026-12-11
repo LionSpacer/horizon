@@ -230,8 +230,16 @@ mod tests {
                 .other
                 .push((key.to_string(), horizon_core::nbt::Tag::Byte(1)));
         }
+        // Registry ids are known for enchantments only: an unknown "!name" key adds no removed id of its own.
+        let strict = |stack: &ItemStack| {
+            network_stack(
+                &|_| 5,
+                &|registry, name| (registry == "minecraft:enchantment").then(|| name.len() as i32),
+                stack,
+            )
+        };
         assert!(
-            convert(&stack).removed.is_empty(),
+            strict(&stack).removed.is_empty(),
             "lookalikes remove nothing"
         );
         for (name, kind) in removable {
@@ -239,7 +247,7 @@ mod tests {
                 .data_mut()
                 .other
                 .push((format!("!{name}"), horizon_core::nbt::Tag::Byte(0)));
-            assert!(convert(&stack).removed.contains(&kind), "{name} is removed");
+            assert!(strict(&stack).removed.contains(&kind), "{name} is removed");
         }
     }
 }
