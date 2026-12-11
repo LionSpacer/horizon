@@ -6612,6 +6612,7 @@ impl Game<'_> {
                     speed: [0.0; 3],
                     count: 2,
                     randomization: 0,
+                    force: false,
                 });
                 self.audio
                     .play("minecraft:entity.shulker_bullet.hit", Some(atp), 1.0, 1.0);
