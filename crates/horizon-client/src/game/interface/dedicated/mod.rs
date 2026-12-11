@@ -852,8 +852,13 @@ pub(in crate::game) fn capture_log(f: impl FnOnce()) -> Vec<String> {
     // A capture inside another (a mod's console command during a control request) keeps its
     // own lines and leaves the outer one as it was.
     let outer = CAPTURE.replace(Some(Vec::new()));
-    f();
-    CAPTURE.replace(outer).unwrap_or_default()
+    // A panic in `f` that a caller catches must not leave this capture installed.
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let lines = CAPTURE.replace(outer).unwrap_or_default();
+    if let Err(payload) = ran {
+        std::panic::resume_unwind(payload);
+    }
+    lines
 }
 
 /// Main.main up to the server start: arguments, server.properties (stored
@@ -2817,9 +2822,19 @@ impl Game<'_> {
         }
         let lists = self.server_lists.clone()?;
         let outer = self.console_broadcast.replace(false);
+        // A captured mod command may have feedback pending in the chat capture: the built-in
+        // runs with its own, and the outer one is put back after it, a panic included.
+        let outer_chat = self.chat_capture.take();
         let mut taken = false;
-        let lines = capture_log(|| taken = self.console_builtin(None, &lists, line, false));
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_log(|| taken = self.console_builtin(None, &lists, line, false))
+        }));
         self.console_broadcast = outer;
+        self.chat_capture = outer_chat;
+        let lines = match ran {
+            Ok(lines) => lines,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         taken.then(|| {
             lines
                 .into_iter()
