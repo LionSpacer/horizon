@@ -1644,7 +1644,9 @@ pub trait PlayersBackendMut {
     /// tracks and ignores one it does not have, so a mod points the camera from
     /// `player_start_tracking` or at an entity the player sees. A client takes the view back on
     /// its own when the entity goes, and the player's sneak key ends the view of a client in
-    /// spectator mode only. Refuses with `ViewerPresentationRefusal`: `Client`, `Stale`, `NoConnection`
+    /// spectator mode only, and only for a camera the server keeps: a view this call set on
+    /// a spectator the server has no camera for stays until the mod sends `None` (from a sneak
+    /// hook, for one). Refuses with `ViewerPresentationRefusal`: `Client`, `Stale`, `NoConnection`
     /// and `StaleEntity`.
     #[access(WorldOnly)]
     fn player_set_camera_entity(

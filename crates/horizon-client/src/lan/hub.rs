@@ -401,7 +401,7 @@ pub struct Hub {
     /// The type every client is shown an entity as (`entity_set_disguise`), by the entity's UUID.
     disguises: crate::fast_hash::FxHashMap<u128, Arc<str>>,
     /// Entities whose disguise changed: their clients are sent them again.
-    disguise_dirty: Vec<u128>,
+    disguise_dirty: Vec<(u128, u64)>,
     pub lan: Lan,
     pub config: HubConfig,
     /// What the hooks fired inside a click or a name format are given; the
@@ -3960,10 +3960,11 @@ impl Hub {
         );
         level.range_percent = Some(self.entity_range_percent);
         if !disguise_dirty.is_empty() {
-            level.repair(&disguise_dirty, &mut viewers);
+            let uuids: Vec<u128> = disguise_dirty.iter().map(|d| d.0).collect();
+            level.repair(&uuids, &mut viewers);
             // An entity of another dimension keeps its mark until that dimension's pass.
             self.disguise_dirty
-                .extend(disguise::not_in(&disguise_dirty, &entities));
+                .extend(disguise::not_in(&disguise_dirty, &entities, self.ticks));
         }
         let (types, sync) = (&mut self.entity_types, &self.sync);
         level.tick(&entities, &self.riding, &mut viewers, |kind| {

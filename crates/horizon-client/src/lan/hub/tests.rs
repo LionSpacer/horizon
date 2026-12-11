@@ -3810,7 +3810,7 @@ fn a_disguise_is_marked_when_it_changes() {
     assert!(!hub.set_disguise(7, Some("minecraft:pig")), "already so");
     assert_eq!(hub.disguise_of(7), Some("minecraft:pig"));
     assert!(hub.set_disguise(7, Some("minecraft:cow")));
-    assert_eq!(hub.disguise_dirty, [7], "marked once");
+    assert_eq!(hub.disguise_dirty, [(7, hub.ticks)], "marked once");
     let mut e = EntityState::default();
     e.reset(1, 7, "minecraft:zombie");
     let mut other = EntityState::default();
@@ -3830,9 +3830,13 @@ fn a_disguise_mark_stays_until_its_own_dimension_handles_it() {
     use crate::lan::entity::EntityState;
     let mut here = EntityState::default();
     here.reset(1, 7, "minecraft:zombie");
-    let kept = super::disguise::not_in(&[7, 9], &[&here]);
-    assert_eq!(kept, [9]);
-    assert!(super::disguise::not_in(&[7], &[&here]).is_empty());
+    let kept = super::disguise::not_in(&[(7, 10), (9, 10)], &[&here], 20);
+    assert_eq!(kept, [(9, 10)]);
+    assert!(super::disguise::not_in(&[(7, 10)], &[&here], 20).is_empty());
+    assert!(
+        super::disguise::not_in(&[(9, 10)], &[&here], 110).is_empty(),
+        "a mark nobody handles expires"
+    );
 }
 
 /// `online_players_named` lists what `online_players` filtered by name lists, in the same order, for every name in

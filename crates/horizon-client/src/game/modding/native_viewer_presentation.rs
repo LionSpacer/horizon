@@ -110,11 +110,20 @@ impl Game<'_> {
         if target.encode_utf16().count() > 32767 {
             return Err(View::TooLarge);
         }
+        // The score keeps the display name it has: the packet would clear it otherwise.
+        let display = self
+            .score
+            .board
+            .scores
+            .get(target)
+            .and_then(|scores| scores.get(&objective))
+            .and_then(|s| s.display.as_ref())
+            .map(horizon_client::scoreboard::component_tag);
         let packet = C::SetScore(play::SetScore {
             owner: target.to_owned(),
             objective,
             score,
-            display: None,
+            display,
             number_format,
         });
         if !fits_frame(&packet) {

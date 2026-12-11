@@ -29,13 +29,24 @@ pub(super) fn as_kind(e: &EntityState, kind: &str) -> EntityState {
 
 /// The marked uuids of `dirty` that none of `entities` has: entities of another dimension, which
 /// keep their mark until that dimension's pass.
-pub(super) fn not_in(dirty: &[u128], entities: &[&EntityState]) -> Vec<u128> {
+/// A mark is dropped after [`MARK_TICKS`], so one whose entity is gone from every dimension does
+/// not stay queued for good.
+pub(super) fn not_in(
+    dirty: &[(u128, u64)],
+    entities: &[&EntityState],
+    now: u64,
+) -> Vec<(u128, u64)> {
     dirty
         .iter()
         .copied()
-        .filter(|u| !entities.iter().any(|e| e.uuid == *u))
+        .filter(|&(u, at)| {
+            now.saturating_sub(at) < MARK_TICKS && !entities.iter().any(|e| e.uuid == u)
+        })
         .collect()
 }
+
+/// How long a mark waits for the dimension its entity is in (ticks).
+const MARK_TICKS: u64 = 100;
 
 impl Hub {
     /// Shows the entity `uuid` as the type `kind` (its registry id), or as itself with `None`;
@@ -51,8 +62,8 @@ impl Hub {
             }
             None => self.disguises.remove(&uuid).is_some(),
         };
-        if changed && !self.disguise_dirty.contains(&uuid) {
-            self.disguise_dirty.push(uuid);
+        if changed && !self.disguise_dirty.iter().any(|d| d.0 == uuid) {
+            self.disguise_dirty.push((uuid, self.ticks));
         }
         changed
     }
