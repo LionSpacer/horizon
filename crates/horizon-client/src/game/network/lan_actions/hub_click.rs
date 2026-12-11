@@ -210,8 +210,18 @@ impl Game<'_> {
         if p.container != 0 && g.menu.as_ref().is_none_or(|m| m.window != p.container) {
             return false;
         }
-        let Some((kind, slots)) = host.hub.open_drag(conn, p.container) else {
-            return false;
+        // A drag in a chest-like container is the hub's; the inventory's own window (its crafting grid), a crafting
+        // table, a machine and a station keep theirs in the engine's menu: the drag type is the second pair of bits
+        // of the button.
+        let (kind, slots) = match host.hub.open_drag(conn, p.container) {
+            Some(drag) => drag,
+            None => (
+                ((p.button >> 2) & 3) as u8,
+                host.menus
+                    .get(&conn)
+                    .map(|menus| menus.quick_craft_slots(p.container).to_vec())
+                    .unwrap_or_default(),
+            ),
         };
         if slots.is_empty() {
             return false;
@@ -249,6 +259,8 @@ impl Game<'_> {
         // A canceled workstation-view drag must not leave the view's drag open.
         if let Some(menu) = host.menus.get_mut(&conn) {
             menu.view_drag = false;
+            // The drag an engine menu keeps ends empty too, or its end packet would still distribute the cursor.
+            menu.reset_quick_craft(p.container);
         }
         if p.container == 0 {
             if let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) {

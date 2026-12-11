@@ -236,6 +236,24 @@ impl Game<'_> {
             .and_then(|host| host.play.get(&target))
             .is_some_and(|p| p.merchant.is_some())
         {
+            // The owner's own take of the result is refused while a payment slot holds a quarantined stack
+            // (`lan_merchant_click`): the viewer's is too.
+            if slot == 2
+                && self
+                    .lan
+                    .as_ref()
+                    .and_then(|host| host.play.get(&target))
+                    .and_then(|play| play.merchant.as_ref())
+                    .is_some_and(|menu| {
+                        menu.slots[..2]
+                            .iter()
+                            .flatten()
+                            .any(|stack| self.quarantine_holds(stack))
+                    })
+            {
+                self.lan_resync_merchant(target);
+                return true;
+            }
             self.lan_merchant_op_as(target, viewer, None, false, op)
         } else {
             self.lan_view_machine_click(viewer, target, op)
