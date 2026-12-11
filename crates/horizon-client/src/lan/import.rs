@@ -581,6 +581,11 @@ pub fn import_player(
             ));
         }
     }
+    // Without a position the record's dimension is discarded (`Kept` puts the held one back
+    // below), so it must not reach `apply`, which would intern its name for the process's life.
+    if !request.parts.contains(&"position") {
+        level.dimension.clear();
+    }
     let kept = Kept::of(&hub.guests[i], &request.parts);
     // `apply` fills the slots a record holds and leaves the others as they are, which is right
     // for a player loaded into an empty guest and wrong here: the held player holds what its
