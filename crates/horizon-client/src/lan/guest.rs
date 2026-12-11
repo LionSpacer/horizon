@@ -1383,9 +1383,16 @@ impl Guest {
         body.attribute("minecraft:max_health")
             .map_or(20.0, |max| max as f32)
     }
-    /// The scale its body's dimensions were last built with (1 until it has a body).
-    pub fn scale(&self) -> f64 {
-        self.motion.as_ref().map_or(1.0, |m| f64::from(m.scale))
+    /// The largest extent from the feet that the stored body's box (whatever its dimensions: scale, an
+    /// `entity_size` listener) or any pose's box at its scale can reach, in blocks: 1.8 for a body of the standing
+    /// size, and for a guest without a body.
+    pub fn body_extent(&self) -> f64 {
+        self.motion.as_ref().map_or(1.8, |m| {
+            let d = m.dimensions;
+            f64::from(d.height)
+                .max(f64::from(d.width) / 2.0)
+                .max(1.8 * f64::from(m.scale))
+        })
     }
     /// `Entity.getBoundingBox`.
     pub fn bounds(&self) -> Aabb {
@@ -3782,19 +3789,20 @@ mod tests {
         }
     }
 
-    /// `scale()` is the body's `minecraft:scale` (1 without a body): what a splash potion widens its search by.
+    /// `body_extent()` is the stored body's largest reach from the feet (1.8 without a body): what a splash potion
+    /// widens its search by.
     #[test]
-    fn scale_is_the_bodys_scale_or_one() {
+    fn body_extent_follows_the_stored_body() {
         let Some((_assets, resources)) = resources() else {
             return;
         };
         let mut g = guest_at([0.5, 64.0, 0.5]);
-        assert_eq!(g.scale(), 1.0);
+        assert_eq!(g.body_extent(), 1.8);
         let mut m = PlayerMotion::new(&resources, Vec3::new(0.5, 64.0, 0.5)).unwrap();
         set_base(&mut m, "minecraft:scale", 2.0);
         m.set_pose(Pose::Standing).unwrap();
         g.motion = Some(Box::new(m));
-        assert_eq!(g.scale(), 2.0);
+        assert!((g.body_extent() - 3.6).abs() < 1e-5, "{}", g.body_extent());
     }
 
     #[test]

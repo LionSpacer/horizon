@@ -2617,16 +2617,16 @@ impl Game<'_> {
         // the potion's box grown by 4, 2, 4 can be reached (`splash_distance_sqr`);
         // a margin on every side covers any difference between a guest row's box and
         // its body's (a move this tick: 2; a pose the row announced before the body
-        // took it: any pose box of a body at scale `s` lies within 1.8 * s above its feet,
-        // so a scaled guest adds 1.8 for each unit of scale above 1), `splash_on_player`
-        // tests exactly.
-        let largest = self.lan.as_ref().map_or(1.0, |host| {
+        // took it: both boxes stand on the same feet, so they differ by at most the
+        // larger one's reach, `Guest::body_extent`, which a scale or an `entity_size`
+        // listener can make more than the standing 1.8), `splash_on_player` tests exactly.
+        let largest = self.lan.as_ref().map_or(1.8, |host| {
             host.hub
                 .guests
                 .iter()
-                .fold(1.0_f64, |m, g| m.max(g.scale()))
+                .fold(1.8_f64, |m, g| m.max(g.body_extent()))
         });
-        let margin = 2.0 + 1.8 * (largest - 1.0);
+        let margin = 2.0 + (largest - 1.8);
         let reach = splash_area(at).inflate(Vec3::new(margin, margin, margin));
         self.for_each_player_meeting(reach, |g| {
             g.splash_on_player(&effects, at, age, owner, duration_scale)
