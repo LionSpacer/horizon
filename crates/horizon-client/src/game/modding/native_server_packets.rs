@@ -9,7 +9,7 @@
 //! hands the packets over and ends the staging. A player is delayed only in a tick in which they are
 //! sent a watched packet, and then by the rest of that tick.
 use super::Game;
-use horizon_client::lan::Ruling;
+use horizon_client::lan::{Ruling, outgoing_watch};
 use mod_api::ClientPacket;
 
 /// What the mods rule on one encoded packet (`body`: its id as a varint, then its bytes). `hook` is
@@ -39,6 +39,17 @@ fn rule_body(
     } else {
         Ruling::Keep
     }
+}
+
+fn rule_staged_body(
+    body: &[u8],
+    from_mod: bool,
+    hook: impl FnOnce(i32, &ClientPacket, bool, &mut Vec<u8>, &mut bool),
+) -> Ruling {
+    if !outgoing_watch::watched_body(body) {
+        return Ruling::Keep;
+    }
+    rule_body(body, from_mod, hook)
 }
 
 impl Game<'_> {
@@ -82,7 +93,7 @@ impl Game<'_> {
                 let ruled = self.as_guest(conn, |game| {
                     for body in &staged {
                         let from_mod = body.is_from_mod();
-                        rulings.push(rule_body(
+                        rulings.push(rule_staged_body(
                             body,
                             from_mod,
                             |id, view, from_mod, bytes, canceled| {
@@ -146,6 +157,27 @@ mod tests {
             *canceled = true;
         });
         assert_eq!(both, Ruling::Cancel);
+    }
+
+    #[test]
+    fn an_unwatched_staged_packet_keeps_order_without_reaching_the_hook() {
+        let _lock = outgoing_watch::test_lock();
+        outgoing_watch::clear();
+        outgoing_watch::watch(&[5], true);
+        let seen = std::cell::Cell::new(0);
+        let staged = [packet(&[1]), vec![6, 9]];
+        let rulings: Vec<_> = staged
+            .iter()
+            .map(|body| {
+                rule_staged_body(body, false, |_, _, _, bytes, _| {
+                    seen.set(seen.get() + 1);
+                    bytes[0] = 7;
+                })
+            })
+            .collect();
+        outgoing_watch::watch(&[5], false);
+        assert_eq!(rulings, [Ruling::Replace(vec![5, 7]), Ruling::Keep]);
+        assert_eq!(seen.get(), 1);
     }
 
     #[test]

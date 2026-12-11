@@ -3234,7 +3234,6 @@ impl Game<'_> {
         let root = self.world_root.clone();
         let in_place = host.hub.config.dimension.clone();
         let levels = host.hub.config.levels;
-        // A bot joins as a brand-new player: no saved file is read for it
         let owner = host.owner.as_mut();
         let tick = host.hub.ticks;
         let (guests, provenance) = host.hub.provenance_parts();

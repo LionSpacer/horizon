@@ -70,12 +70,6 @@ impl Game<'_> {
         });
         self.creatures.lan_sounds.last_mut()
     }
-    /// Sends `count` particles around `at` to the players in this level
-    /// within 32 blocks, as `ServerLevel.sendParticles` does: each offset is
-    /// a Gaussian times `spread`, and `speed` scales their motion (a zero
-    /// count sends one particle moving along `spread`). Block particle types
-    /// need `state`; item particles need a validated stack; trail and vibration aren't supported.
-    /// True means queued, not drawn.
     /// `level_send_particles` with `ServerLevel.sendParticles`' `force`: the same request
     /// and answer, sent to the players within 512 blocks and drawn whatever their particle
     /// setting. It marks the request `level_send_particles` queued last.
@@ -97,6 +91,12 @@ impl Game<'_> {
         }
         true
     }
+    /// Sends `count` particles around `at` to the players in this level
+    /// within 32 blocks, as `ServerLevel.sendParticles` does: each offset is
+    /// a Gaussian times `spread`, and `speed` scales their motion (a zero
+    /// count sends one particle moving along `spread`). Block particle types
+    /// need `state`; item particles need a validated stack; trail and vibration aren't supported.
+    /// True means queued, not drawn.
     pub(super) fn level_send_particles(
         &mut self,
         level: LevelRef,

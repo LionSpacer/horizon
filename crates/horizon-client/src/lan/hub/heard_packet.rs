@@ -32,7 +32,6 @@ impl Hub {
         credits: &mut Vec<ReceiveLease<NetEvent>>,
         events: &mut Vec<HostEvent>,
     ) -> Option<(S, Credit)> {
-        // A bot's packets are not held for the mods' packet hooks.
         if !self.packets_listened || self.heard_pass.take() == Some(conn) {
             return Some((packet, credit));
         }

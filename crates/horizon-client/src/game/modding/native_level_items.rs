@@ -71,15 +71,6 @@ impl Game<'_> {
         }
         self.spawn_level_item(level, stack, at, None, 10)
     }
-    /// Spawns `stack` as an item entity at `x y z` (`new ItemEntity(level, x,
-    /// y, z, stack)` and `addFreshEntity`): its own random motion (up 0.2, up
-    /// to 0.1 either way across), with `pickup_delay` ticks before it can be
-    /// picked up, as `ItemEntity.setPickupDelay` at construction (vanilla
-    /// passes 10 for a block's drop, 40 for a player's throw and 32767 for
-    /// never). None, with nothing
-    /// spawned, for an empty stack or an unknown item, a value that isn't
-    /// finite, on a client, for a stale handle, a level not in place, or an
-    /// item a mod kept out (`native_entity_join_level`).
     /// The dropped item entities of the level with their stacks (`level_item_entities`):
     /// the level's entity walk, narrowed to items, each with its complete stack. None where
     /// `level_all_entities` is None.
@@ -98,6 +89,15 @@ impl Game<'_> {
                 .collect(),
         )
     }
+    /// Spawns `stack` as an item entity at `x y z` (`new ItemEntity(level, x,
+    /// y, z, stack)` and `addFreshEntity`): its own random motion (up 0.2, up
+    /// to 0.1 either way across), with `pickup_delay` ticks before it can be
+    /// picked up, as `ItemEntity.setPickupDelay` at construction (vanilla
+    /// passes 10 for a block's drop, 40 for a player's throw and 32767 for
+    /// never). None, with nothing
+    /// spawned, for an empty stack or an unknown item, a value that isn't
+    /// finite, on a client, for a stale handle, a level not in place, or an
+    /// item a mod kept out (`native_entity_join_level`).
     pub(super) fn level_spawn_item(
         &mut self,
         level: LevelRef,

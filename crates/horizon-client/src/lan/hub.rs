@@ -4871,7 +4871,6 @@ impl Hub {
                         g.input = p.flags;
                         if g.client_loaded() {
                             // The events only tell the mods: nothing is queued with none loaded.
-                            // A bot's key state is not told to the mods; its
                             let listening = self.mods_loaded;
                             if listening {
                                 events.push(HostEvent::Input {
