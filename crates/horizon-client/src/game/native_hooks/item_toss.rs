@@ -289,6 +289,19 @@ mod item_toss_return_tests {
                         .is_none()
                 );
                 assert_eq!(game.dropped.len(), before, "no item joins the world");
+                // A whole held stack comes back whole, not as the one-item copy of a flash.
+                let slot = game.selected;
+                game.inventory[slot] = Some(ItemStack::new("minecraft:stone", 5));
+                assert!(!game.drop_held(true));
+                assert_eq!(game.dropped.len(), before, "still no item in the world");
+                let stone_back: i64 = game
+                    .inventory
+                    .iter()
+                    .flatten()
+                    .filter(|stack| &*stack.item == "minecraft:stone")
+                    .map(|stack| stack.count as i64)
+                    .sum();
+                assert_eq!(stone_back, 5, "all five stones are back in the inventory");
             });
         });
     }

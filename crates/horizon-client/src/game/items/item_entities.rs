@@ -1141,10 +1141,15 @@ impl Game<'_> {
         // stack back refunds it), and then the guest's prediction is wrong as well.
         let (kept, diverged) = self
             .as_guest(conn, |g| {
-                let mut predicted = g.inventory[g.selected].clone();
+                let selected = g.selected;
+                let mut predicted = g.inventory[selected].clone();
                 horizon_client::items::take_held_drop(&mut predicted, all, g.spectator());
                 let kept = g.drop_held(all);
-                (kept, g.inventory[g.selected] != predicted)
+                // A listener may also have moved the selection, which the guest never predicted.
+                (
+                    kept,
+                    g.selected != selected || g.inventory[selected] != predicted,
+                )
             })
             .unwrap_or((false, false));
         if let Some(host) = self.lan.as_mut() {

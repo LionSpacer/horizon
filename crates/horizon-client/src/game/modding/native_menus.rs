@@ -143,11 +143,20 @@ impl Game<'_> {
         menu: &str,
         size: usize,
         title: Text,
-        items: Vec<Option<ItemStack>>,
+        mut items: Vec<Option<ItemStack>>,
         replace: MenuReplace,
     ) -> Option<i32> {
         let conn = self.native_conn(uuid)?;
         self.close_for_open(conn, replace);
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            for stack in items.iter_mut().flatten() {
+                stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
+            }
+        }
         let window = self.lan.as_mut()?.hub.open_native_menu_of(
             conn,
             menu,

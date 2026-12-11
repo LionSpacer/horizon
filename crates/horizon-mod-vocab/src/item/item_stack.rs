@@ -779,22 +779,91 @@ impl ItemStack {
     /// 256 entries per level it also stops after 65,536 stacks in all.
     pub fn nesting_depth(&self, host: &dyn crate::Host) -> u32 {
         let mut budget = MAX_NESTING_VISITS;
-        self.nesting_depth_within(host, MAX_NESTING, &mut budget)
-            .min(MAX_NESTING)
+        let patch = self.components().map(|patch| patch.as_nbt());
+        Self::nesting_depth_within(host, patch, MAX_NESTING, &mut budget).min(MAX_NESTING)
     }
-    fn nesting_depth_within(&self, host: &dyn crate::Host, levels: u32, budget: &mut usize) -> u32 {
+    /// The depth below the component patch `patch`, walking the borrowed NBT: no descendant is
+    /// cloned, so a hostile deep item costs no copies of its payloads.
+    fn nesting_depth_within(
+        host: &dyn crate::Host,
+        patch: Option<&Compound>,
+        levels: u32,
+        budget: &mut usize,
+    ) -> u32 {
+        let Some(patch) = patch else {
+            return 0;
+        };
         if levels == 0 {
             return 0;
         }
         let mut deepest = 0;
-        for inner in self.contained_stacks(host) {
+        for inner in Self::contained_patches(host, patch) {
             if *budget == 0 {
                 return MAX_NESTING;
             }
             *budget -= 1;
-            deepest = deepest.max(1 + inner.nesting_depth_within(host, levels - 1, budget));
+            deepest = deepest.max(1 + Self::nesting_depth_within(host, inner, levels - 1, budget));
         }
         deepest
+    }
+    /// The component patches (None for an item with none) of the stacks `contained_stacks` would
+    /// read from `patch`, in the same order, with the same filtering of entries `from_nbt` refuses.
+    fn contained_patches<'a>(
+        host: &dyn crate::Host,
+        patch: &'a Compound,
+    ) -> Vec<Option<&'a Compound>> {
+        let own = |id: &str| {
+            if patch.contains_key(&JavaString::from(format!("!{id}").as_str())) {
+                return None;
+            }
+            patch.get(&JavaString::from(id))
+        };
+        let mut found = Vec::new();
+        if let Some(Tag::List(entries)) = own("minecraft:container") {
+            for entry in entries.iter().take(MAX_CONTAINED) {
+                if let Tag::Compound(entry) = entry
+                    && let Some(Tag::Compound(item)) = entry.get(&JavaString::from("item"))
+                    && let Some(inner) = Self::readable_item(host, item)
+                {
+                    found.push(inner);
+                }
+            }
+        }
+        if let Some(Tag::List(entries)) = own("minecraft:bundle_contents") {
+            for entry in entries.iter().take(MAX_CONTAINED) {
+                if let Tag::Compound(item) = entry
+                    && let Some(inner) = Self::readable_item(host, item)
+                {
+                    found.push(inner);
+                }
+            }
+        }
+        found
+    }
+    /// `from_nbt`'s checks on an item compound without building the stack: Some(its component
+    /// patch) when it reads, None when `from_nbt` would refuse it.
+    fn readable_item<'a>(
+        host: &dyn crate::Host,
+        item: &'a Compound,
+    ) -> Option<Option<&'a Compound>> {
+        let Tag::String(id) = item.get(&JavaString::from("id"))? else {
+            return None;
+        };
+        let id = crate::Identifier::parse(&id.to_string_lossy()).ok()?;
+        let key = host.item_key(&id)?;
+        let count = match item.get(&JavaString::from("count")) {
+            None => 1,
+            Some(value) => damage_value(value).ok()?,
+        };
+        Self::new(key, count)?;
+        match item.get(&JavaString::from("components")) {
+            Some(Tag::Compound(patch)) => {
+                patch_damage(patch).ok()?;
+                Some(Some(patch))
+            }
+            None => Some(None),
+            _ => None,
+        }
     }
     /// Encode the item NBT escape using this host's canonical id, never a process-local key.
     /// Returns None when id metadata is unavailable. Only components present on the
