@@ -1564,9 +1564,9 @@ mod tests {
 
         KEY_CALLS.with(|calls| calls.set(0));
         list.update_all(|g| g.position[0] += 1.0);
+        // The same name written again (a fresh handle of it, not a self-assignment).
         list.update(3, |g| {
-            let same = g.dimension;
-            g.dimension = same;
+            g.dimension = horizon_core::LevelName::new(g.dimension.as_str())
         });
         list.update_where(
             |g| g.conn < 4,
