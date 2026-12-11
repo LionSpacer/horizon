@@ -442,14 +442,24 @@ mod tests {
                 ("minecraft:zombie", MobCategory::Monster),
                 ("minecraft:cow", MobCategory::Creature),
                 ("minecraft:bat", MobCategory::Ambient),
-                ("minecraft:glow_squid", MobCategory::UndergroundWaterCreature),
+                (
+                    "minecraft:glow_squid",
+                    MobCategory::UndergroundWaterCreature,
+                ),
                 ("minecraft:cod", MobCategory::WaterAmbient),
                 ("minecraft:ender_dragon", MobCategory::Monster),
             ] {
-                assert_eq!(game.entity_type_classification(kind), Some(category), "{kind}");
+                assert_eq!(
+                    game.entity_type_classification(kind),
+                    Some(category),
+                    "{kind}"
+                );
             }
             assert_eq!(game.entity_type_classification("minecraft:item"), None);
-            assert_eq!(game.entity_type_classification("minecraft:no_such_kind"), None);
+            assert_eq!(
+                game.entity_type_classification("minecraft:no_such_kind"),
+                None
+            );
         });
     }
 

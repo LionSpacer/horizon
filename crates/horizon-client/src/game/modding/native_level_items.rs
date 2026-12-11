@@ -397,7 +397,14 @@ mod tests {
                 .level_spawn_item(level, 1.5, 70.0, 2.5, stone.clone(), 10)
                 .unwrap();
             let second = game
-                .level_spawn_item(level, 4.5, 70.0, 2.5, ItemStack::new("minecraft:dirt", 1), 10)
+                .level_spawn_item(
+                    level,
+                    4.5,
+                    70.0,
+                    2.5,
+                    ItemStack::new("minecraft:dirt", 1),
+                    10,
+                )
                 .unwrap();
             let items = game.level_item_entities(level).unwrap();
             assert_eq!(items.len(), 2);

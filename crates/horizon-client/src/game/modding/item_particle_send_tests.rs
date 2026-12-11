@@ -98,7 +98,15 @@ fn forced_particle_is_marked_for_512_blocks_and_plain_one_is_not() {
         let key = mod_api::__private::particle_named_key("minecraft:flame").unwrap();
         let options = mod_api::ParticleOptions::simple(key);
         let level = game.level(game.dim.id()).unwrap();
-        assert!(level.send_particles_forced(game, &options, None, [0.0, 64.0, 0.0], [0.0; 3], 0.0, 1));
+        assert!(level.send_particles_forced(
+            game,
+            &options,
+            None,
+            [0.0, 64.0, 0.0],
+            [0.0; 3],
+            0.0,
+            1
+        ));
         assert!(game.creatures.lan_particles.last().unwrap().force);
         game.creatures.lan_particles.clear();
         assert!(level.send_particles(game, &options, None, [0.0, 64.0, 0.0], [0.0; 3], 0.0, 1));

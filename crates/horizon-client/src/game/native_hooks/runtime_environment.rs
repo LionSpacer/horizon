@@ -27,7 +27,8 @@ impl Game<'_> {
 
 /// The version name of `protocol`: only this build's own protocol has one (`WorldVersion.name()`).
 pub(crate) fn protocol_name_of(protocol: i32) -> Option<&'static str> {
-    (protocol == horizon_core::version::PROTOCOL_VERSION).then_some(horizon_core::version::VANILLA_VERSION)
+    (protocol == horizon_core::version::PROTOCOL_VERSION)
+        .then_some(horizon_core::version::VANILLA_VERSION)
 }
 
 #[cfg(test)]

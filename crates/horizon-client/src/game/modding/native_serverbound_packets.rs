@@ -35,12 +35,7 @@ impl Game<'_> {
             self.as_guest(conn, |game| {
                 game.native_serverbound_packet(player, &view, &mut canceled);
                 if !canceled && listened {
-                    game.native_serverbound_packet_body(
-                        player,
-                        &view,
-                        &mut body,
-                        &mut canceled,
-                    );
+                    game.native_serverbound_packet_body(player, &view, &mut body, &mut canceled);
                 }
             });
             if !canceled && listened {

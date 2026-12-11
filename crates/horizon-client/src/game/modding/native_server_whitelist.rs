@@ -9,6 +9,10 @@ impl Game<'_> {
             return false;
         };
         let lists = lists.lock().unwrap();
-        lists.white.entries().iter().any(|entry| entry.user.id == uuid)
+        lists
+            .white
+            .entries()
+            .iter()
+            .any(|entry| entry.user.id == uuid)
     }
 }

@@ -299,7 +299,8 @@ mod tests {
     #[ignore = "daily"]
     fn offline_statistics_are_read_from_the_stats_file() {
         with_game(|game| {
-            let dir = std::env::temp_dir().join(format!("horizon-offline-stats-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("horizon-offline-stats-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             game.world_root = dir.clone();
             let path = super::super::stats::player_json(&dir, "stats", [0, 0, 0, 7]);
@@ -314,7 +315,10 @@ mod tests {
                 serde_json::from_str(&game.offline_player_statistics(7).unwrap()).unwrap();
             assert_eq!(read["stats"]["minecraft:custom"]["minecraft:jump"], 9);
             assert_eq!(read["stats"]["minecraft:killed"]["minecraft:zombie"], 1);
-            assert!(read["stats"].get("minecraft:mined").is_none(), "empty types are left out");
+            assert!(
+                read["stats"].get("minecraft:mined").is_none(),
+                "empty types are left out"
+            );
             assert_eq!(read["DataVersion"], horizon_world::DATA_VERSION);
             assert_eq!(game.offline_player_statistics(8), None, "another UUID");
             for bad in [

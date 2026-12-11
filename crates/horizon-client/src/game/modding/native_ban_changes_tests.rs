@@ -17,7 +17,12 @@ fn a_change_is_kept_only_while_a_mod_listens() {
     );
     // No mod in this test listens, so the change is not kept.
     super::native_ban_changes::queue(BanListKind::Players, true, player_record(&ban));
-    assert!(super::native_ban_changes::PENDING.lock().unwrap().is_empty());
+    assert!(
+        super::native_ban_changes::PENDING
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

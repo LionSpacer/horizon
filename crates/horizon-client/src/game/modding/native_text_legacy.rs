@@ -48,6 +48,10 @@ mod tests {
             .chars()
             .map(|(c, style)| (c, style.color))
             .collect();
-        assert_eq!(font, [('B', Some(0x55FF55))], "the font's reading: the last §a");
+        assert_eq!(
+            font,
+            [('B', Some(0x55FF55))],
+            "the font's reading: the last §a"
+        );
     }
 }
