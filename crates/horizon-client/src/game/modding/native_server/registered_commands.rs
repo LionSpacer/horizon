@@ -3,7 +3,10 @@
 //! before its functions load, and on each `/reload`. The tree lives on `Game`, so a function
 //! line naming a mod command parses with no hub; a hub, once there is one, takes that same tree.
 
-use super::{CommandArguments, Game, command_arguments, command_tree, register_dispatcher};
+use super::permission_gate::{self, NodeGate};
+use super::{
+    CommandArguments, Game, command_arguments, command_tree_accepting, register_dispatcher,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -19,13 +22,20 @@ pub(in crate::game) struct NativeCommands {
     /// The mods' tree, without Horizon's moderation commands.
     pub(super) tree: Value,
     pub(super) arguments: CommandArguments,
-    /// The usages the mods registered, aliases expanded, for the hub's tree with the moderation
-    /// commands.
+    /// The usages the mods registered, aliases expanded, for `command_info`.
     usages: Vec<mod_api::Command>,
     /// Each alias that made it into the tree, to the root it stands for (`Command::alias`).
     pub(super) aliases: HashMap<String, String>,
     /// The roots (aliases included) that have a secret usage (`Command::secret_input`).
     pub(super) secret: HashSet<String>,
+    /// The command paths a permission node decides for each player (empty without a custom
+    /// permission handler).
+    pub(super) gate: NodeGate,
+    /// The vanilla roots a dedicated server's mods took over (`replace_vanilla_commands`), each
+    /// with the mod that has it.
+    pub(super) taken: HashMap<String, &'static str>,
+    /// Why a root two mods claim stayed vanilla's: a dedicated server refuses to start on one.
+    pub(super) conflicts: Vec<String>,
 }
 
 /// The session's state of the mods' commands.
@@ -38,14 +48,42 @@ pub(in crate::game) struct NativeCommandState {
     generation: u64,
     /// The command sources mods kept to answer later (`Commands::detach_reply`).
     pub(super) replies: super::command_reply::ReplyBook,
+    /// The connections of held arrivals whose first tree a deferred placement left out: sent at
+    /// confirmation whatever the gate is then (`send_held_initial_tree`).
+    pub(in crate::game) held_trees: Vec<u32>,
+    /// Whether the mods are being asked what each player's tree keeps (`native_filter_commands`).
+    /// `player_commands_sent` gets a mutable host, so it can resend a tree, which would ask again:
+    /// a resend made meanwhile waits for the pass (`deferred_resends`).
+    pub(in crate::game) filtering: bool,
+    /// The players whose tree a mod asked to resend while a permission query was answered or a
+    /// pass ran: resent once neither does (`run_deferred_tree_resends`).
+    pub(in crate::game) deferred_resends: Vec<mod_api::PlayerRef>,
+    /// The node sight was asked to refresh while a permission query was answered.
+    pub(in crate::game) deferred_sight: bool,
+    /// Whether the deferred resends are being sent.
+    pub(in crate::game) resending: bool,
+    /// How many node decisions are being published (`publishing`): what a handler asks for
+    /// meanwhile waits until the outermost has committed its answers, paths and sight.
+    pub(in crate::game) publishing: u32,
+    /// `command-override.<root>=<mod id>` from `server.properties`: who gets a root two mods claim.
+    pub(in crate::game) overrides: HashMap<String, String>,
 }
 
 impl NativeCommandState {
+    /// The root a mod's command `line` (without its slash) is looked up by: its first word, as
+    /// typed.
+    pub(in crate::game) fn root(line: &str) -> &str {
+        line.split(' ').next().unwrap_or_default()
+    }
+
     /// The traversal level of a mod's root (`line`, without its slash), when registered.
     /// The parsed executable node enforces its own usage level separately.
     pub(in crate::game) fn level(&self, line: &str) -> Option<u8> {
-        let name = line.split(' ').next().unwrap_or_default();
-        self.registered.as_ref()?.levels.get(name).copied()
+        self.registered
+            .as_ref()?
+            .levels
+            .get(Self::root(line))
+            .copied()
     }
 
     /// Whether `line`'s root has a secret usage (`Command::secret_input`): its text is not
@@ -65,12 +103,23 @@ impl NativeCommandState {
     /// The text a player below the level of `line`'s root is answered with, when a usage of that
     /// root set one (`Command::denied_message`); `None` keeps vanilla's unknown-command answer.
     pub(in crate::game) fn denied(&self, line: &str) -> Option<&str> {
-        let name = line.split(' ').next().unwrap_or_default();
         self.registered
             .as_ref()?
             .denied
-            .get(name)
+            .get(Self::root(line))
             .map(String::as_str)
+    }
+
+    /// The mod that took over the vanilla root `name` on this dedicated server, if one did.
+    pub(in crate::game) fn taken(&self, name: &str) -> Option<&'static str> {
+        self.registered.as_ref()?.taken.get(name).copied()
+    }
+
+    /// Why a vanilla root two mods claim has no owner, one line per root.
+    pub(in crate::game) fn conflicts(&self) -> &[String] {
+        self.registered
+            .as_ref()
+            .map_or(&[], |commands| commands.conflicts.as_slice())
     }
 
     /// The denied text for a player of `permission` typing `line`: only when the player is below
@@ -93,29 +142,89 @@ impl Game<'_> {
         if !self.is_logical_server() {
             return;
         }
+        // Inside a permission answer (a handler that reloads) the handler's service is out of the
+        // game and reads as not gathered: a rebuild would leave every gated usage out. It is
+        // asked again for the next tick instead.
+        if self.permission_query_state.is_active() {
+            log::warn!(
+                "Horizon: the mods' commands are not rebuilt inside a permission answer; they are rebuilt at the next tick"
+            );
+            self.native_commands.refresh = true;
+            return;
+        }
         let mut registered = Vec::new();
         self.native_register_commands(&mut registered);
-        let (usages, asked) = expand_aliases(registered);
-        let vanilla = horizon_client::command::vanilla::session_dispatcher(
+        let owners = mod_api::__private::take_usage_owners();
+        // Only a dedicated server's mods take vanilla roots over; LAN and single player keep them.
+        let mut claims = Vec::new();
+        if self.options.dedicated.is_some() {
+            self.native_replace_vanilla_commands(&mut claims);
+        }
+        let mut with_nodes = Vec::new();
+        self.native_register_node_commands(&mut with_nodes);
+        let node_owners = mod_api::__private::take_usage_owners();
+        let policy = self.permission_service.node_policy();
+        let arguments = command_arguments();
+        let mut vanilla = horizon_client::command::vanilla::session_dispatcher(
             &self.level.rule_registry,
             features,
         );
-        let arguments = command_arguments();
         let hub = self.lan.as_ref().map(|host| &host.hub);
-        let (tree, levels, problems) = command_tree(
+        if let Some(sink) = hub.and_then(|hub| hub.provenance()) {
+            crate::game::commands::provenance::register(
+                &mut vanilla,
+                sink.alert_level(),
+                sink.policy().quarantine,
+            );
+        }
+        let is_vanilla = |name: &str| {
+            hub.is_some_and(|hub| hub.vanilla_command(name)) || vanilla.find(name).is_some()
+        };
+        let (mut taken, conflicts, lost) =
+            resolve_claims(&claims, &self.native_commands.overrides, is_vanilla);
+        for conflict in conflicts.iter().chain(&lost) {
+            log::error!("Horizon: {conflict}");
+        }
+        // A taken root keeps only its winner's usages, plain or gated, before the gate splits
+        // them by node.
+        let registered = owned_usages(registered, &owners, &taken, |c| &c.usage);
+        let with_nodes = owned_usages(with_nodes, &node_owners, &taken, |c| &c.command.usage);
+        let (registered, asked) = expand_aliases(registered);
+        let (usages, mut gate, gate_problems) =
+            permission_gate::split_usages(&registered, &with_nodes, policy, &arguments);
+        for p in gate_problems {
+            log::warn!("Horizon: a native mod's command was left out: {p}");
+        }
+        let (tree, levels, problems, rejected) = command_tree_accepting(
             &usages,
-            |name| hub.is_some_and(|hub| hub.vanilla_command(name)) || vanilla.find(name).is_some(),
+            |name| !taken.contains_key(name) && is_vanilla(name),
             &arguments,
         );
         for p in problems {
             log::warn!("Horizon: a native mod's command was left out: {p}");
         }
-        // An alias the tree left out (vanilla has the word) is no alias of the command.
+        // A usage the tree refused (a vanilla name, another kind, a usage that does not parse)
+        // must not leave its paths gated or hidden.
+        gate.without_usages(&rejected);
+        // An alias the tree left out (vanilla has the word), or whose root the tree left out, is
+        // no alias of a command.
         let aliases: HashMap<String, String> = asked
             .into_iter()
-            .filter(|(alias, _)| levels.contains_key(alias))
+            .filter(|(alias, root)| levels.contains_key(alias) && levels.contains_key(root))
             .collect();
-        let secret = secret_roots(&usages);
+        let secret = secret_roots(&usages, &rejected);
+        // A root whose owner has no usage left in the tree (none registered, or all refused)
+        // stays vanilla's: taking it would leave no command of that name, the console's included.
+        // The other mods' usages of it were vanilla names, so the tree is the same.
+        taken.retain(|root, owner| {
+            let kept = levels.contains_key(root);
+            if !kept {
+                log::error!(
+                    "Horizon: the mod {owner} takes over /{root} but none of its usages of /{root} was accepted; vanilla's /{root} stays"
+                );
+            }
+            kept
+        });
         let state = &mut self.native_commands;
         state.generation = state.generation.wrapping_add(1);
         state.registered = Some(NativeCommands {
@@ -126,15 +235,21 @@ impl Game<'_> {
             usages,
             aliases,
             secret,
+            gate,
+            taken,
+            conflicts,
         });
         self.ui.dispatcher.0 = Arc::new(vanilla);
         self.restore_native_commands();
     }
 
-    /// Gives the hub the session's mod commands, with Horizon's moderation commands, when it
-    /// lacks them; first asks the mods again when one asked (`native_refresh_commands`), and then
-    /// sends every player their tree.
+    /// Gives the hub the session's mod commands when it lacks them; first asks the mods again
+    /// when one asked (`native_refresh_commands`), and then sends every player their tree.
     pub(in crate::game) fn register_native_commands(&mut self) {
+        // A reload asked inside a permission answer is done now, whole (`cmd_reload`).
+        self.run_deferred_reload();
+        // What a deferred batch left pending (a sight change asked while it ran) is done now.
+        self.run_deferred_tree_resends();
         let refresh = std::mem::take(&mut self.native_commands.refresh);
         let Some(host) = self.lan.as_ref() else {
             return;
@@ -148,19 +263,7 @@ impl Game<'_> {
         else {
             return;
         };
-        // Horizon's own moderation commands go in the same tree, so operators' clients complete
-        // them instead of showing them as unknown; the game still runs them itself
-        // (`run_guest_command`). A mod's command of the same name wins.
-        let extras = super::super::tempban::moderation_commands(
-            host.hub.chat_filter_on(),
-            self.server_lists.is_some(),
-        );
-        let usages = [commands.usages.as_slice(), &extras].concat();
-        let (tree, _, _) = command_tree(
-            &usages,
-            |name| host.hub.vanilla_command(name),
-            &commands.arguments,
-        );
+        let tree = commands.tree.clone();
         let replacing = host.native_commands_sent.is_some();
         host.native_commands_sent = Some(self.native_commands.generation);
         host.hub
@@ -175,10 +278,27 @@ impl Game<'_> {
 
     /// Restore mod nodes after vanilla rebuilds the session's command tree.
     pub(in crate::game) fn restore_native_commands(&mut self) {
-        if let Some(commands) = &self.native_commands.registered {
-            register_dispatcher(
+        if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
+            crate::game::commands::provenance::register(
                 Arc::make_mut(&mut self.ui.dispatcher.0),
-                &commands.tree,
+                sink.alert_level(),
+                sink.policy().quarantine,
+            );
+        }
+        if let Some(commands) = &self.native_commands.registered {
+            let mut extra = None;
+            if self.provenance_on() && commands.tree["children"].get("antidupe").is_some() {
+                let mut filtered = commands.tree.clone();
+                if let Some(children) = filtered["children"].as_object_mut() {
+                    children.remove("antidupe");
+                }
+                extra = Some(filtered);
+            }
+            let dispatcher = Arc::make_mut(&mut self.ui.dispatcher.0);
+            remove_roots(dispatcher, &commands.taken);
+            register_dispatcher(
+                dispatcher,
+                extra.as_ref().unwrap_or(&commands.tree),
                 "native_mod_command",
                 &commands.arguments,
             );
@@ -209,6 +329,13 @@ fn expand_aliases(usages: Vec<mod_api::Command>) -> (Vec<mod_api::Command>, Vec<
                 // The same alias on another usage of the root.
                 continue;
             }
+            // An alias is one root word: a space would make it a usage under another root.
+            if alias.is_empty() || alias.contains(char::is_whitespace) {
+                log::warn!(
+                    "Horizon: a native mod's alias was left out: `{alias}` for `{root}` is not one word"
+                );
+                continue;
+            }
             if alias == root || roots.contains(alias) || !taken.insert(alias.clone()) {
                 log::warn!(
                     "Horizon: a native mod's alias was left out: `{alias}` for `{root}` is taken"
@@ -236,14 +363,143 @@ fn expand_aliases(usages: Vec<mod_api::Command>) -> (Vec<mod_api::Command>, Vec<
 }
 
 /// The roots that have a usage marked `Command::secret_input`.
-fn secret_roots(usages: &[mod_api::Command]) -> HashSet<String> {
+/// `rejected` are the indexes of the usages the tree left out: they register nothing, so they
+/// mark no root.
+fn secret_roots(usages: &[mod_api::Command], rejected: &[usize]) -> HashSet<String> {
     usages
         .iter()
-        .filter(|usage| usage.secret)
-        .map(|usage| root_of(&usage.usage).to_owned())
+        .enumerate()
+        .filter(|(index, usage)| usage.secret && !rejected.contains(index))
+        .map(|(_, usage)| root_of(&usage.usage).to_owned())
         .collect()
 }
 
+/// The `command-override.<root>=<mod id>` lines of `server.properties`.
+pub(in crate::game) fn command_overrides(
+    properties: &horizon_java_properties::Properties,
+) -> HashMap<String, String> {
+    properties
+        .map
+        .iter()
+        .filter_map(|(key, value)| {
+            let root = command_root(key.strip_prefix("command-override.")?);
+            Some((root.to_owned(), value.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// The root a claim or an override line names: its first word, whatever spaces surround it,
+/// without a leading slash.
+fn command_root(text: &str) -> &str {
+    let word = text.split_whitespace().next().unwrap_or_default();
+    word.strip_prefix('/').unwrap_or(word)
+}
+
+/// Who gets each vanilla root the mods claim: the one mod that claims it, or the mod its
+/// `command-override` line names. A root two mods claim with no line naming one of them stays
+/// vanilla's, and its conflict line says why (the server refuses to start). A lone claim whose line
+/// names another mod loses and the root stays vanilla's, with the third list's line saying why.
+/// Roots vanilla doesn't have are not claims.
+fn resolve_claims(
+    claims: &[mod_api::Answered<String>],
+    overrides: &HashMap<String, String>,
+    vanilla: impl Fn(&str) -> bool,
+) -> (HashMap<String, &'static str>, Vec<String>, Vec<String>) {
+    let mut claimers: std::collections::BTreeMap<&str, Vec<&'static str>> = Default::default();
+    for claim in claims {
+        let root = command_root(&claim.answer);
+        if !vanilla(root) {
+            continue;
+        }
+        let mods = claimers.entry(root).or_default();
+        if !mods.contains(&claim.mod_id) {
+            mods.push(claim.mod_id);
+        }
+    }
+    let mut taken = HashMap::new();
+    let mut conflicts = Vec::new();
+    let mut lost = Vec::new();
+    for (root, mods) in claimers {
+        let chosen = match (mods.as_slice(), overrides.get(root)) {
+            ([only], Some(name)) if name != only => {
+                lost.push(format!(
+                    "command-override.{root}={name} names a mod that doesn't take over /{root}, so {only}'s claim loses and vanilla's /{root} stays"
+                ));
+                continue;
+            }
+            ([only], _) => Some(*only),
+            (_, Some(name)) => mods.iter().copied().find(|id| id == name),
+            _ => None,
+        };
+        match chosen {
+            Some(owner) => {
+                taken.insert(root.to_owned(), owner);
+            }
+            None => conflicts.push(format!(
+                "the mods {} all take over /{root}: set command-override.{root}=<mod id> in server.properties to choose one{}",
+                mods.join(" and "),
+                overrides
+                    .get(root)
+                    .map(|name| format!(" (it names {name}, which doesn't)"))
+                    .unwrap_or_default()
+            )),
+        }
+    }
+    (taken, conflicts, lost)
+}
+
+/// The usages left once each taken root keeps only its owner's: `owners` names the mod of each
+/// usage by index (a usage it doesn't name is kept), and `usage` reads an entry's usage text.
+fn owned_usages<T>(
+    usages: Vec<T>,
+    owners: &[&'static str],
+    taken: &HashMap<String, &'static str>,
+    usage: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    usages
+        .into_iter()
+        .enumerate()
+        .filter(|(index, entry)| {
+            // The parser's literal: a usage's `/list` is a root of its own, not vanilla's `list`.
+            let root = usage(entry).split_whitespace().next().unwrap_or_default();
+            match (taken.get(root), owners.get(*index)) {
+                (Some(owner), Some(by)) => owner == by,
+                _ => true,
+            }
+        })
+        .map(|(_, usage)| usage)
+        .collect()
+}
+
+/// Takes vanilla's root literals named in `taken` out of `dispatcher`, with the root aliases that
+/// redirect to them, so the mods' commands of those names are the only ones.
+fn remove_roots(
+    dispatcher: &mut horizon_client::command::Dispatcher,
+    taken: &HashMap<String, &'static str>,
+) {
+    if taken.is_empty() {
+        return;
+    }
+    let removed: Vec<usize> = dispatcher.nodes[0]
+        .children
+        .iter()
+        .copied()
+        .filter(|&child| taken.contains_key(dispatcher.nodes[child].name()))
+        .collect();
+    let nodes = &dispatcher.nodes;
+    let kept: Vec<usize> = nodes[0]
+        .children
+        .iter()
+        .copied()
+        .filter(|child| {
+            !removed.contains(child)
+                && nodes[*child]
+                    .redirect
+                    .is_none_or(|target| !removed.contains(&target))
+        })
+        .collect();
+    dispatcher.nodes[0].children = kept;
+}
 /// The root of each usage that sets a denied text: the first usage of a root that sets one
 /// answers for it, so a usage's own level still decides who runs the command.
 fn denied_texts(usages: &[mod_api::Command]) -> HashMap<String, String> {
@@ -365,6 +621,7 @@ fn vanilla_command_info(
 
 #[cfg(test)]
 mod tests {
+    use super::super::command_tree;
     use super::*;
 
     #[test]
@@ -381,6 +638,9 @@ mod tests {
                 usages: Vec::new(),
                 aliases: HashMap::new(),
                 secret: HashSet::new(),
+                gate: NodeGate::default(),
+                taken: HashMap::new(),
+                conflicts: Vec::new(),
             }),
             ..NativeCommandState::default()
         };
@@ -536,12 +796,34 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_with_a_space_is_refused() {
+        let usages = vec![
+            mod_api::Command::new("tool").alias("locked reset").alias(""),
+            mod_api::Command::new("other").alias("o"),
+        ];
+        let (expanded, asked) = expand_aliases(usages);
+        let words: Vec<&str> = expanded.iter().map(|u| u.usage.as_str()).collect();
+        assert_eq!(words, ["tool", "other", "o"]);
+        assert_eq!(asked, [("o".to_owned(), "other".to_owned())]);
+    }
+
+    #[test]
+    fn a_rejected_usage_marks_no_secret_root() {
+        let usages = [
+            mod_api::Command::new("key <k:word>").secret_input(),
+            mod_api::Command::new("time <k:word>").secret_input(),
+        ];
+        let secret = secret_roots(&usages, &[1]);
+        assert_eq!(secret, HashSet::from(["key".to_owned()]));
+    }
+
+    #[test]
     fn a_secret_usage_marks_its_root_and_the_state_answers_for_a_line() {
         let usages = [
             mod_api::Command::op("key set <k:word>", 4).secret_input(),
             mod_api::Command::new("plain"),
         ];
-        let secret = secret_roots(&usages);
+        let secret = secret_roots(&usages, &[]);
         let state = NativeCommandState {
             registered: Some(NativeCommands {
                 levels: HashMap::new(),
@@ -551,6 +833,9 @@ mod tests {
                 usages: Vec::new(),
                 aliases: HashMap::new(),
                 secret,
+                gate: NodeGate::default(),
+                taken: HashMap::new(),
+                conflicts: Vec::new(),
             }),
             ..NativeCommandState::default()
         };
