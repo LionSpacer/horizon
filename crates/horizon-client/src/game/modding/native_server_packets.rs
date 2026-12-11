@@ -44,9 +44,10 @@ fn rule_body(
 fn rule_staged_body(
     body: &[u8],
     from_mod: bool,
+    watched: impl Fn(&[u8]) -> bool,
     hook: impl FnOnce(i32, &ClientPacket, bool, &mut Vec<u8>, &mut bool),
 ) -> Ruling {
-    if !outgoing_watch::watched_body(body) {
+    if !watched(body) {
         return Ruling::Keep;
     }
     rule_body(body, from_mod, hook)
@@ -96,6 +97,7 @@ impl Game<'_> {
                         rulings.push(rule_staged_body(
                             body,
                             from_mod,
+                            outgoing_watch::watched_body,
                             |id, view, from_mod, bytes, canceled| {
                                 game.native_server_packet(
                                     player, id, view, from_mod, bytes, canceled,
@@ -161,21 +163,22 @@ mod tests {
 
     #[test]
     fn an_unwatched_staged_packet_keeps_order_without_reaching_the_hook() {
-        let _lock = outgoing_watch::test_lock();
-        outgoing_watch::clear();
-        outgoing_watch::watch(&[5], true);
         let seen = std::cell::Cell::new(0);
         let staged = [packet(&[1]), vec![6, 9]];
         let rulings: Vec<_> = staged
             .iter()
             .map(|body| {
-                rule_staged_body(body, false, |_, _, _, bytes, _| {
-                    seen.set(seen.get() + 1);
-                    bytes[0] = 7;
-                })
+                rule_staged_body(
+                    body,
+                    false,
+                    |body| body.first() == Some(&5),
+                    |_, _, _, bytes, _| {
+                        seen.set(seen.get() + 1);
+                        bytes[0] = 7;
+                    },
+                )
             })
             .collect();
-        outgoing_watch::watch(&[5], false);
         assert_eq!(rulings, [Ruling::Replace(vec![5, 7]), Ruling::Keep]);
         assert_eq!(seen.get(), 1);
     }
