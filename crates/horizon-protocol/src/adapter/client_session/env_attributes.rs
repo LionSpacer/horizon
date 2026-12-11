@@ -210,17 +210,18 @@ const EFFECT_COLOURS: &[&str] = &[
 fn colour(tag: &Tag) -> Option<i32> {
     match tag {
         Tag::Int(v) => Some(*v),
-        // `[r, g, b]` from 0 to 1 (26.3's `ExtraCodecs.RGB_COLOR_CODEC` alternative).
+        // `[r, g, b]` from 0 to 1 (26.3's `ExtraCodecs.RGB_COLOR_CODEC` alternative): each channel read as a
+        // float and made 8-bit as `ARGB.as8BitChannel` does (`Mth.floor(v * 255.0F)`, masked to a byte, no clamp).
         Tag::List(parts) if parts.len() == 3 => {
             let mut rgb = 0;
             for part in parts {
                 let v = match part {
-                    Tag::Float(bits) => f32::from_bits(*bits) as f64,
-                    Tag::Double(bits) => f64::from_bits(*bits),
-                    Tag::Int(v) => *v as f64,
+                    Tag::Float(bits) => f32::from_bits(*bits),
+                    Tag::Double(bits) => f64::from_bits(*bits) as f32,
+                    Tag::Int(v) => *v as f32,
                     _ => return None,
                 };
-                rgb = (rgb << 8) | (v.clamp(0.0, 1.0) * 255.0).round() as i32;
+                rgb = (rgb << 8) | ((v * 255.0).floor() as i32 & 0xff);
             }
             Some(rgb)
         }
@@ -916,12 +917,27 @@ mod tests {
         assert_eq!(dim.get("effects"), Some(&s("minecraft:overworld")));
     }
 
+    /// 1.21.10's `DimensionType` reads `fixed_time` as a long; 26.3 has no such number, so a value the payload
+    /// still carries (a data pack written for 1.21.10) is the dimension's own and goes through as it is.
+    #[test]
+    fn a_legacy_fixed_time_of_a_custom_dimension_is_kept_exactly() {
+        for (has_fixed_time, time) in [(Some(1), Tag::Long(1000)), (None, Tag::Int(13_000))] {
+            let mut dim = Tag::compound([("skybox", s("none")), ("fixed_time", time.clone())]);
+            if let (Some(v), Tag::Compound(root)) = (has_fixed_time, &mut dim) {
+                root.insert("has_fixed_time".into(), Tag::Byte(v));
+            }
+            old_dimension_type(ServerVersion::V1_21_10, &mut dim);
+            assert_eq!(dim.get("fixed_time"), Some(&time));
+        }
+    }
+
     #[test]
     fn a_colour_as_three_floats_becomes_a_number() {
         let f = |v: f32| Tag::Float(v.to_bits());
         assert_eq!(
             colour(&Tag::List(vec![f(1.0), f(0.5), f(0.0)])),
-            Some(0xff8000)
+            // Vanilla: floor(0.5F * 255.0F) = floor(127.5) = 127 = 0x7f.
+            Some(0xff7f00)
         );
         let biome = Tag::compound([
             (
