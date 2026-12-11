@@ -160,8 +160,8 @@ impl Game<'_> {
         flash.count = 1;
         match self.add_stack_to_inventory(stack) {
             Some(rest) => {
-                self.spawn_item(rest, at, v, 0);
-                if let Some(item) = self.just_spawned_item() {
+                let spawned = self.spawn_item(rest, at, v, 0);
+                if let Some(item) = spawned.and_then(|id| self.dropped_item_mut(id)) {
                     item.thrower = None;
                     item.target = owner;
                 }
