@@ -53,7 +53,7 @@ impl Game<'_> {
         };
         if self.native_send(player.uuid(), C::SetCamera(play::SetCamera { camera_id })) {
             // Kept so a client that loses the entity (it is shown as another type) gets the camera back.
-            let target = entity.map(|entity| entity.uuid());
+            let target = entity.and_then(|entity| self.entity_uuid(entity));
             if let Some(host) = self.lan.as_mut() {
                 host.hub.update_guest(conn, |g| g.camera_target = target);
             }
