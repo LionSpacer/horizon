@@ -444,38 +444,56 @@ impl<E: Entry> UserList<E> {
         self.told(Change::Added(entry));
         true
     }
-    /// `add` for a caller that must know the list reached the disk: when the save fails the list is
-    /// put back as it was, nobody is told of a change, and the error is returned.
+    /// `add` for a caller that must know the entry is on disk: when the file can't be written, the
+    /// error comes back, the list is exactly as it was (its order included) and no watcher is told.
+    /// `add`, as vanilla's, keeps an entry it couldn't save and only logs.
+    ///
+    /// The entry goes on a copy of the list, which becomes the list once it is saved, since a put
+    /// that grows the table reorders it and taking the entry out again does not. A save can fail
+    /// after the file was emptied, or leave its recovery copy (`durable::write_in_place`), which a
+    /// load would take; so after a failure the list as it was is saved again, which replaces both.
+    /// If that save fails too, the next load may still find the refused entry: the error is logged.
     pub fn try_add(&mut self, entry: E) -> std::io::Result<bool> {
         let key = JKey(E::key(entry.user()));
         if self.map.get(&key).is_some_and(|old| entry.same(old)) {
             return Ok(false);
         }
-        let old = self.map.put(key.clone(), entry.clone());
-        if let Err(e) = self.save() {
-            match old {
-                Some(old) => {
-                    self.map.put(key, old);
-                }
-                None => {
-                    self.map.remove(&key);
-                }
+        let mut staged = self.map.snapshot();
+        staged.put(key, entry.clone());
+        if let Err(e) = self.write(&Self::json_of(&staged)) {
+            if let Err(restore) = self.save() {
+                log::error!(
+                    "Could not save {} again as it was after a refused change ({restore}); \
+                     its next load may hold the refused entry",
+                    self.file.display()
+                );
             }
             return Err(e);
         }
+        self.map = staged;
         self.told(Change::Added(entry));
         Ok(true)
     }
-    /// `remove` with the same guarantee as `try_add`: a failed save leaves the entry in the list.
+    /// `remove` with the same guarantee as `try_add`: when the file can't be written the error comes
+    /// back, the list is exactly as it was (its order included) and no watcher is told. A failed
+    /// save leaves the list as it was saved again, which replaces a recovery copy or emptied file.
     pub fn try_remove(&mut self, user: &E::User) -> std::io::Result<bool> {
         let key = JKey(E::key(user));
-        let Some(entry) = self.map.remove(&key) else {
+        let mut staged = self.map.snapshot();
+        let Some(entry) = staged.remove(&key) else {
             return Ok(false);
         };
-        if let Err(e) = self.save() {
-            self.map.put(key, entry);
+        if let Err(e) = self.write(&Self::json_of(&staged)) {
+            if let Err(restore) = self.save() {
+                log::error!(
+                    "Could not save {} again as it was after a refused change ({restore}); \
+                     its next load may be missing the entry",
+                    self.file.display()
+                );
+            }
             return Err(e);
         }
+        self.map = staged;
         self.told(Change::Removed(entry));
         Ok(true)
     }
@@ -501,8 +519,10 @@ impl<E: Entry> UserList<E> {
         }
     }
     pub fn to_json(&self) -> String {
-        let items = self
-            .map
+        Self::json_of(&self.map)
+    }
+    fn json_of(map: &JavaHashMap<JKey, E>) -> String {
+        let items = map
             .entries()
             .map(|(_, e)| {
                 let mut o = Json::Object(Vec::new());
@@ -513,9 +533,12 @@ impl<E: Entry> UserList<E> {
         Json::Array(items).pretty()
     }
     pub fn save(&self) -> std::io::Result<()> {
+        self.write(&self.to_json())
+    }
+    fn write(&self, json: &str) -> std::io::Result<()> {
         // An existing list is written in place, so its owner and access controls stay; a new one is
         // created whole.
-        crate::durable::write_in_place(&self.file, self.to_json().as_bytes(), |bytes| {
+        crate::durable::write_in_place(&self.file, json.as_bytes(), |bytes| {
             Self::whole(&read_utf8(bytes))
         })
     }
@@ -646,6 +669,53 @@ mod tests {
         }
         // The list and its lock file, no copy.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A refused add leaves nothing a load would take back: whether the save fails after the file
+    /// was emptied and half written or only at its final sync, the list as it was is saved again,
+    /// and a load as at startup has the earlier ban and not the refused one.
+    #[test]
+    fn a_refused_ban_is_not_loaded_back_after_a_late_save_failure() {
+        use crate::durable::{REWRITE_FAULT, RewriteFault};
+        let cases = [
+            ("lists-refused-partial", RewriteFault::Partial),
+            ("lists-refused-sync", RewriteFault::Sync),
+        ];
+        for (tag, fault) in cases {
+            let dir = crate::durable::scratch_dir(tag);
+            let file = dir.join("banned-ips.json");
+            let ban = |ip: &str| BanEntry::new(ip.to_owned(), None, None, None);
+            let mut bans = IpBanList::new(&file);
+            assert!(bans.try_add(ban("10.0.0.1")).unwrap());
+            REWRITE_FAULT.set(Some(fault));
+            assert!(bans.try_add(ban("10.0.0.2")).is_err(), "{tag}");
+            assert!(!bans.contains(&"10.0.0.2".to_owned()), "{tag}");
+            let mut loaded = IpBanList::new(&file);
+            loaded.load().unwrap();
+            assert!(loaded.contains(&"10.0.0.1".to_owned()), "{tag}");
+            assert!(!loaded.contains(&"10.0.0.2".to_owned()), "{tag}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A refused add leaves the list exactly as it was: twelve addresses fill the table, so the
+    /// thirteenth's put would grow it and change their order; refused, the entries and the JSON
+    /// are as before, byte for byte.
+    #[test]
+    fn a_refused_add_leaves_the_order_as_it_was() {
+        use crate::durable::{REWRITE_FAULT, RewriteFault};
+        let dir = crate::durable::scratch_dir("lists-refused-order");
+        let file = dir.join("banned-ips.json");
+        let ban = |i: u32| BanEntry::new(format!("192.168.{i}.{i}"), None, None, None);
+        let mut bans = IpBanList::new(&file);
+        for i in 1..=12 {
+            assert!(bans.try_add(ban(i)).unwrap());
+        }
+        let before = bans.to_json();
+        REWRITE_FAULT.set(Some(RewriteFault::Partial));
+        assert!(bans.try_add(ban(13)).is_err());
+        assert_eq!(bans.to_json(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
