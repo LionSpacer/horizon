@@ -1383,6 +1383,10 @@ impl Guest {
         body.attribute("minecraft:max_health")
             .map_or(20.0, |max| max as f32)
     }
+    /// The scale its body's dimensions were last built with (1 until it has a body).
+    pub fn scale(&self) -> f64 {
+        self.motion.as_ref().map_or(1.0, |m| f64::from(m.scale))
+    }
     /// `Entity.getBoundingBox`.
     pub fn bounds(&self) -> Aabb {
         let [x, y, z] = self.position;
@@ -3776,6 +3780,21 @@ mod tests {
                 &format!("scale {scale}"),
             );
         }
+    }
+
+    /// `scale()` is the body's `minecraft:scale` (1 without a body): what a splash potion widens its search by.
+    #[test]
+    fn scale_is_the_bodys_scale_or_one() {
+        let Some((_assets, resources)) = resources() else {
+            return;
+        };
+        let mut g = guest_at([0.5, 64.0, 0.5]);
+        assert_eq!(g.scale(), 1.0);
+        let mut m = PlayerMotion::new(&resources, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+        set_base(&mut m, "minecraft:scale", 2.0);
+        m.set_pose(Pose::Standing).unwrap();
+        g.motion = Some(Box::new(m));
+        assert_eq!(g.scale(), 2.0);
     }
 
     #[test]

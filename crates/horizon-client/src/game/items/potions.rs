@@ -2615,9 +2615,19 @@ impl Game<'_> {
         // Every player in range (`ThrownSplashPotion.applySplash` over
         // `LivingEntity`s, the players among them): only those whose box meets
         // the potion's box grown by 4, 2, 4 can be reached (`splash_distance_sqr`);
-        // 2 more on every side covers any difference between a guest row's box and
-        // its body's (pose, a move this tick), `splash_on_player` tests exactly.
-        let reach = splash_area(at).inflate(Vec3::new(2.0, 2.0, 2.0));
+        // a margin on every side covers any difference between a guest row's box and
+        // its body's (a move this tick: 2; a pose the row announced before the body
+        // took it: any pose box of a body at scale `s` lies within 1.8 * s above its feet,
+        // so a scaled guest adds 1.8 for each unit of scale above 1), `splash_on_player`
+        // tests exactly.
+        let largest = self.lan.as_ref().map_or(1.0, |host| {
+            host.hub
+                .guests
+                .iter()
+                .fold(1.0_f64, |m, g| m.max(g.scale()))
+        });
+        let margin = 2.0 + 1.8 * (largest - 1.0);
+        let reach = splash_area(at).inflate(Vec3::new(margin, margin, margin));
         self.for_each_player_meeting(reach, |g| {
             g.splash_on_player(&effects, at, age, owner, duration_scale)
         });
