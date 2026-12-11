@@ -4,7 +4,7 @@ pub trait Hooks {
     /// A play packet the server is about to send a player's client, already
     /// encoded, before it reaches the connection (`Connection.send` on the
     /// player's `ServerGamePacketListenerImpl`), for the packet ids the mod
-    /// named with `watch_outgoing_packets` (none by default), in the order sent.
+    /// named with `watch_outgoing_packets` by any mod (none by default), in the order sent.
     /// `player` is the receiver's UUID, `packet_id` the packet's protocol id and
     /// `packet` its type (`minecraft:set_player_team`, `minecraft:custom_payload`;
     /// a custom payload also exposes its channel and bytes).
@@ -27,7 +27,8 @@ that puts its own scoreboard team, latency or display-name packets back when ano
 them, or one that hides an entity's data from some players.
 
 A mod names the packet ids it wants with `ServerHost::watch_outgoing_packets(&ids, true)` and stops
-with `false`; the hook hears only those. A packet of any other id is sent at once, exactly as without
+with `false`; the hook hears only ids some mod watches (the watch is server-wide: every mod that
+listens to `server_packet` hears the ids any mod watches, so check `packet_id` for yours). A packet of any other id is sent at once, exactly as without
 a mod, and a server where nothing is watched pays one flag read per packet. The first watched packet
 a player is sent starts holding that player's packets: it and every packet sent to that player after it
 in the same tick wait, so nothing overtakes it, and are ruled on, in order, just before the tick hands

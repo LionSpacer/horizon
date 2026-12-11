@@ -152,8 +152,10 @@ pub trait ConfigServerHost {
     /// now on (`on`) or no longer. Only a packet of a watched id is offered to `server_packet`;
     /// the others are sent at once. A watched packet and every packet sent to that player after
     /// it in the same tick wait for the end of the tick, so the order is kept: watch the few ids
-    /// you need. Several mods may watch the same id; each stops on its own, and a mod that never
-    /// watches an id never hears one. False on a client.
+    /// you need. Several mods may watch the same id; each stops on its own. The watch is
+    /// server-wide: `server_packet` is told every watched packet of every mod that listens to
+    /// it, so a mod that watches nothing hears the ids others watch, and filters on `packet_id`
+    /// itself. False on a client.
     #[access(WorldOnly)]
     fn watch_outgoing_packets(&mut self, ids: &[i32], on: bool) -> bool;
     /// Side: server.

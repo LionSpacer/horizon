@@ -491,6 +491,13 @@ pub struct PlayerSender {
     /// in `held` until [`Self::release_ruled`], which the game calls once a tick and which ends it.
     /// Off, a send reads one relaxed atomic more than before.
     staging: Arc<AtomicBool>,
+    /// Prepared payloads (a mod's plugin messages) published while staging: each waits with the
+    /// position it was sent at in the staged order, and goes out in that place when
+    /// [`Self::release_ruled`] hands the packets over, so it neither overtakes a held packet nor
+    /// hands over packets nobody ruled on.
+    late: Arc<Mutex<Vec<LatePayload>>>,
+    /// How many packets [`Self::take_staged`] took for the ruling now running (0 outside one).
+    taken: Arc<std::sync::atomic::AtomicUsize>,
     framing: horizon_protocol::connection::Framing,
     to: To,
     /// The connection's bytes on the wire (after compression and encryption), counted by its
@@ -578,6 +585,8 @@ impl PlayerSender {
             pending,
             held: Arc::default(),
             staging: Arc::default(),
+            late: Arc::default(),
+            taken: Arc::default(),
             framing: horizon_protocol::connection::Framing::Network(None),
             to: To::Channel(tx),
             wire: None,
@@ -617,6 +626,8 @@ impl PlayerSender {
             pending,
             held: Arc::default(),
             staging: Arc::default(),
+            late: Arc::default(),
+            taken: Arc::default(),
             framing: horizon_protocol::connection::Framing::Memory,
             to: To::Pool(
                 outbox,
@@ -643,6 +654,8 @@ impl PlayerSender {
             pending: Arc::default(),
             held: Arc::default(),
             staging: Arc::default(),
+            late: Arc::default(),
+            taken: Arc::default(),
             framing: horizon_protocol::connection::Framing::Network(None),
             to: To::Disabled,
             wire: None,
@@ -881,14 +894,19 @@ impl PlayerSender {
     }
     /// The packets held for the ruling, in order, taken out of the queue.
     pub fn take_staged(&self) -> Vec<Body> {
-        std::mem::take(&mut *self.held())
+        let mut held = self.held();
+        self.taken.store(held.len(), Ordering::Relaxed);
+        std::mem::take(&mut *held)
     }
     /// The mods' ruling on packets [`Self::take_staged`] took: kept ones go out as they were,
     /// cancelled ones are dropped, replaced ones go out with their new bytes (id included), all
     /// ahead of what was sent meanwhile, then everything held is handed to the network thread.
     pub fn release_ruled(&self, ruled: impl IntoIterator<Item = (Body, Ruling)>) {
         let mut out = Vec::new();
+        // Where each packet that was ruled on starts in `out`, so a payload sent before it stays before it.
+        let mut starts = Vec::new();
         for (body, ruling) in ruled {
+            starts.push(out.len());
             match ruling {
                 Ruling::Keep => out.push(body),
                 Ruling::Cancel => self.refund(&body),
@@ -903,14 +921,47 @@ impl PlayerSender {
                 }
             }
         }
-        {
-            let mut held = self.held();
-            let meanwhile = std::mem::replace(&mut *held, out);
-            held.extend(meanwhile);
+        let ruled_len = out.len();
+        let ruled_count = starts.len();
+        starts.push(ruled_len);
+        let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(PoisonError::into_inner));
+        self.taken.store(0, Ordering::Relaxed);
+        let mut rest = out;
+        rest.append(&mut self.held());
+        // `late` is in sending order: each goes in right after the packets sent before it.
+        let mut done = 0;
+        for payload in late {
+            let at = match payload.at.checked_sub(ruled_count) {
+                None => starts[payload.at],
+                Some(after) => ruled_len + after,
+            };
+            let at = at.clamp(done, done + rest.len());
+            let mut segment: Vec<Body> = rest.drain(..at - done).collect();
+            done = at;
+            self.deliver_bodies(&mut segment);
+            self.publish_late(payload);
         }
-        self.deliver_held();
+        self.deliver_bodies(&mut rest);
         // Only now: what a mod sent while it ruled stayed behind what it ruled on.
         self.set_staging(false);
+    }
+    /// Hand `bodies` to the network thread, in order.
+    fn deliver_bodies(&self, bodies: &mut Vec<Body>) {
+        if bodies.is_empty() {
+            return;
+        }
+        match &self.to {
+            To::Disabled => bodies.clear(),
+            To::Channel(tx) => drop(tx.send(unshared(std::mem::take(bodies)))),
+            To::Pool(outbox, _) => outbox.send_from(bodies, None),
+        }
+    }
+    /// Queue a payload that waited for a ruling, with the charge it reserved.
+    fn publish_late(&self, payload: LatePayload) {
+        if let To::Pool(outbox, _) = &self.to {
+            // A refused payload gives its charge back itself, as it drops.
+            outbox.publish(payload.bytes, payload.cost);
+        }
     }
     /// Give back what a body that is not sent was charged.
     fn refund(&self, body: &Body) {
@@ -936,6 +987,10 @@ impl PlayerSender {
     pub fn disconnect(&self, reason: horizon_core::nbt::Tag) {
         self.payload_transport.close();
         self.deliver_held();
+        let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(PoisonError::into_inner));
+        for payload in late {
+            self.publish_late(payload);
+        }
         match &self.to {
             To::Disabled => {}
             To::Channel(tx) => drop(tx.send(Out::Disconnect(reason))),
@@ -964,6 +1019,14 @@ fn unshared(held: Vec<Body>) -> Out {
     Out::Packets(held.into_iter().map(Body::into_vec).collect())
 }
 
+/// A prepared payload waiting for a ruling to end: its framed bytes, their charge and `at`, the
+/// number of packets sent to the player before it in the staged order.
+struct LatePayload {
+    at: usize,
+    bytes: Vec<u8>,
+    cost: usize,
+}
+
 /// A transaction-owned packet. Dropping it cancels its retained-byte reservation.
 pub struct PreparedPayload {
     sender: PlayerSender,
@@ -973,11 +1036,29 @@ pub struct PreparedPayload {
 impl PreparedPayload {
     /// Publish exactly the bytes prepared earlier, after the transaction commits.
     pub fn publish(mut self) -> Result<(), PayloadSendError> {
-        self.sender.deliver_held();
-        let bytes = self.bytes.take().expect("prepared bytes");
         let To::Pool(outbox, _) = &self.sender.to else {
             unreachable!()
         };
+        if self.sender.staging() {
+            // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
+            if !outbox.alive() {
+                return Err(PayloadSendError::Disconnected);
+            }
+            let bytes = self.bytes.take().expect("prepared bytes");
+            let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
+            self.sender
+                .late
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(LatePayload {
+                    at,
+                    bytes,
+                    cost: self.cost,
+                });
+            return Ok(());
+        }
+        self.sender.deliver_held();
+        let bytes = self.bytes.take().expect("prepared bytes");
         if outbox.publish(bytes, self.cost) {
             Ok(())
         } else {
@@ -2880,6 +2961,8 @@ fn play(
         pending,
         held: Arc::default(),
         staging: Arc::default(),
+        late: Arc::default(),
+        taken: Arc::default(),
         framing: c.writer.framing(),
         to: To::Pool(outbox.clone(), watch.clone()),
         wire: Some(c.reader.counters.clone()),
@@ -5001,6 +5084,7 @@ mod tests {
     fn staged_packets_wait_for_the_ruling_and_keep_their_order() {
         let (tx, rx) = channel();
         let sender = PlayerSender::new(tx, Arc::default());
+        let _watch = crate::lan::outgoing_watch::test_lock();
         crate::lan::outgoing_watch::watch(&[120], true);
         // Packet 1 is not watched and goes out at once; 120 is, and 3 and 4 wait behind it.
         for body in [vec![1u8], vec![120, 2], vec![3], vec![4]] {
@@ -5044,6 +5128,7 @@ mod tests {
     fn staged_packets_say_whether_a_mod_sent_them() {
         let (tx, _rx) = channel();
         let sender = PlayerSender::new(tx, Arc::default());
+        let _watch = crate::lan::outgoing_watch::test_lock();
         crate::lan::outgoing_watch::watch(&[121], true);
         sender.send(vec![121, 1]);
         {
@@ -5466,6 +5551,8 @@ mod outgoing_budget_tests {
             pending,
             held: Arc::default(),
             staging: Arc::default(),
+            late: Arc::default(),
+            taken: Arc::default(),
             framing,
             to: To::Pool(
                 outbox,
@@ -5516,6 +5603,33 @@ mod outgoing_budget_tests {
             s.body_for_client(State::Configuration, config.clone()),
             Some(config)
         );
+    }
+    /// A mod's payload published while a watched packet waits for its ruling goes out behind the
+    /// packets sent before it and ahead of the ones sent after it, never between them and the ruling.
+    #[test]
+    fn a_payload_published_while_staging_keeps_its_place_in_the_order() {
+        let (sender, queued) = PlayerSender::payload_executor_test_sender(Transport::empty());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[120], true);
+        sender.send(vec![120, 1]);
+        sender.send(vec![3]);
+        crate::lan::outgoing_watch::watch(&[120], false);
+        assert!(sender.staging());
+        let id = PayloadId("test:raw".into());
+        let payload = sender.prepare_payload(vec![77, 88], &id).unwrap();
+        payload.publish().unwrap();
+        // Nothing, the payload included, is queued before the ruling.
+        assert!(queued().is_empty());
+        let staged = sender.take_staged();
+        assert_eq!(staged.len(), 2);
+        sender.send(vec![4]);
+        sender.release_ruled(staged.into_iter().map(|body| (body, Ruling::Keep)));
+        let out = queued();
+        assert_eq!(out.len(), 4);
+        assert_eq!((&out[0], &out[1]), (&vec![120, 1], &vec![3]));
+        assert_eq!(out[3], vec![4]);
+        assert!(out[2].ends_with(&[77, 88]), "the payload is third: {out:?}");
+        assert!(!sender.staging());
     }
     #[test]
     fn empty_prepared_journal_records_are_bounded_and_fully_refunded() {

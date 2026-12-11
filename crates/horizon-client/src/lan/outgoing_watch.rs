@@ -51,12 +51,21 @@ pub fn watched_body(body: &[u8]) -> bool {
         .is_some_and(|map| map.contains_key(&id))
 }
 
+/// Held by a test while it uses the process-wide registry, so tests in other modules that watch ids
+/// at the same time cannot add or clear ids in between its steps.
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ids_are_watched_until_every_watcher_stopped() {
+        let _lock = test_lock();
         clear();
         assert!(!any() && !watched_body(&[5]));
         watch(&[5, 6], true);
