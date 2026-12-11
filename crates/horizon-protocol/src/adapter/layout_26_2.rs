@@ -114,9 +114,6 @@ fn respawn(payload: &[u8]) -> Result<Vec<u8>> {
     Ok(w.data)
 }
 
-/// `minecraft:barrier` in the pinned item registry.
-const BARRIER: i32 = 577;
-
 /// 26.3 sends an advancement's tab position after the whole advancement; 26.2 inside its display, after
 /// the background (an advancement without a display has none). The icon takes the client's item ids.
 pub(super) fn advancements(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
