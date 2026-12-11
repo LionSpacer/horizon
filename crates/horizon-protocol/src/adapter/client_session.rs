@@ -1086,14 +1086,6 @@ fn layout_then_ids(
     id: i32,
     payload: &[u8],
 ) -> Result<Sent> {
-    // update_recipes carries 26.3 item ids in its property sets and stonecutter recipes (1.21.2 and later).
-    if state == State::Play
-        && id == packet_ids::play::clientbound::UPDATE_RECIPES
-        && version.at_most(ServerVersion::V26_2)
-        && !version.at_most(ServerVersion::V1_21_1)
-    {
-        return Ok(Sent::Rewritten(update_recipes(ids, payload)?));
-    }
     if state == State::Play
         && id == packet_ids::play::clientbound::COMMANDS
         && version.at_most(ServerVersion::V26_2)
