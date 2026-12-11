@@ -164,6 +164,16 @@ impl Game<'_> {
         if !self.world.loaded(x, z) {
             return Err(Refusal::NotLoaded { pos });
         }
+        // The block read is this level's, so the player must be in this level too.
+        let conn = self.player_connection(player)?;
+        let in_level = self
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.hub.guest(conn))
+            .is_some_and(|guest| guest.dimension == self.dim.id());
+        if !in_level {
+            return Err(Refusal::OtherLevel);
+        }
         let state = self.world.block(x, y, z);
         self.player_show_block(player, pos, state)
     }
