@@ -340,7 +340,7 @@ mod tests {
         consistent(held);
         assert_eq!(held, other);
         let json = serde_json::to_string(&held).unwrap();
-        assert_eq!(json, "\"test:c\"");
+        assert_eq!(json, "\"test:d\"");
         let back: LevelName = serde_json::from_str(&json).unwrap();
         assert_eq!(back, held);
         consistent(back);

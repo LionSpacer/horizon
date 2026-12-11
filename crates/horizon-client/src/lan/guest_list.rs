@@ -304,6 +304,36 @@ impl GuestList {
         }
     }
 
+    /// [`Self::update_all`] for the rows `needs` picks, read without an edit: a pass whose closure
+    /// leaves most rows as they are (a scan every tick over thousands of players) edits and notes as
+    /// written only the rows it changes. `needs` is asked in join order, each row after the edits
+    /// of the rows before it, and must say yes for every row `update` would change.
+    pub fn update_where(
+        &mut self,
+        mut needs: impl FnMut(&Guest) -> bool,
+        mut update: impl FnMut(&mut Guest),
+    ) {
+        for index in 0..self.rows.len() {
+            if needs(&self.rows[index]) {
+                self.update(index, &mut update);
+            }
+        }
+    }
+
+    /// [`Self::update_where`] for an edit that follows from what `find` read in the row: `find`
+    /// works out the change (None: leave the row), `update` applies it, so the work is done once.
+    pub fn update_with<C>(
+        &mut self,
+        mut find: impl FnMut(&Guest) -> Option<C>,
+        mut update: impl FnMut(&mut Guest, C),
+    ) {
+        for index in 0..self.rows.len() {
+            if let Some(change) = find(&self.rows[index]) {
+                self.update(index, |g| update(g, change));
+            }
+        }
+    }
+
     /// Borrow only the tracker and its read-only view inputs for a tracking pass.
     /// The predicate cannot mutate indexed keys, and no whole mutable guest escapes.
     pub(super) fn tracking_viewers<'a>(
@@ -775,56 +805,6 @@ mod tests {
             );
             assert_eq!(list.uuid_index(guest.uuid), Some(index));
         }
-    }
-
-    thread_local! {
-        static KEY_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-    fn counted_key(name: &str) -> mod_api::DimensionKey {
-        KEY_CALLS.with(|calls| calls.set(calls.get() + 1));
-        match name {
-            "minecraft:the_nether" => mod_api::DimensionKey::NETHER,
-            "minecraft:the_end" => mod_api::DimensionKey::END,
-            _ => mod_api::DimensionKey::OVERWORLD,
-        }
-    }
-
-    /// An edit that leaves a guest's dimension name as it was does not resolve the name to a key
-    /// (every edit of every player would), and one that changes it rebinds the guest's residency.
-    #[test]
-    fn an_edit_resolves_the_dimension_only_when_the_name_changed() {
-        let journal = crate::join_seq::residency::Journal::default();
-        let mut list = GuestList::default();
-        list.extend((0..4_u32).map(guest));
-        list.bind_residency(&journal, counted_key);
-        let owner =
-            |list: &GuestList, i: usize| list[i].residency.location().unwrap().owner.dimension;
-        assert!((0..4).all(|i| owner(&list, i) == mod_api::DimensionKey::OVERWORLD));
-
-        KEY_CALLS.with(|calls| calls.set(0));
-        list.update_all(|g| g.position[0] += 1.0);
-        list.update(3, |g| g.dimension = "minecraft:overworld".into());
-        assert_eq!(KEY_CALLS.with(std::cell::Cell::get), 0);
-
-        list.update(2, |g| g.dimension = "minecraft:the_nether".into());
-        assert_eq!(owner(&list, 2), mod_api::DimensionKey::NETHER);
-        assert!(
-            [0, 1, 3]
-                .into_iter()
-                .all(|i| owner(&list, i) == mod_api::DimensionKey::OVERWORLD)
-        );
-
-        // The same name again, from new text: no key is worked out.
-        KEY_CALLS.with(|calls| calls.set(0));
-        list.update(2, |g| {
-            g.dimension = String::from("minecraft:the_nether").into()
-        });
-        assert_eq!(KEY_CALLS.with(std::cell::Cell::get), 0);
-        assert_eq!(owner(&list, 2), mod_api::DimensionKey::NETHER);
-
-        list.update(2, |g| g.dimension = "minecraft:the_end".into());
-        assert_eq!(owner(&list, 2), mod_api::DimensionKey::END);
-        check(&list);
     }
 
     #[test]
@@ -1552,6 +1532,132 @@ mod tests {
         let mut list = GuestList::default();
         list.push(guest(1));
         list.update_nameless(0, |g| g.name = "Renamed".into());
+    }
+
+    thread_local! {
+        static KEY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    /// The dimension key the residency tests bind: the nether and the end by name, a name longer
+    /// than 64 bytes as the end too, the rest the overworld. Counts its calls.
+    fn counted_key(id: &str) -> mod_api::DimensionKey {
+        KEY_CALLS.with(|calls| calls.set(calls.get() + 1));
+        match id {
+            "minecraft:the_nether" => mod_api::DimensionKey::NETHER,
+            "minecraft:the_end" => mod_api::DimensionKey::END,
+            _ if id.len() > 64 => mod_api::DimensionKey::END,
+            _ => mod_api::DimensionKey::OVERWORLD,
+        }
+    }
+
+    /// An edit that leaves a guest's dimension name as it was does not resolve the name to a key
+    /// (a hundred thousand edits a tick at 6000 players), and one that changes it rebinds the
+    /// guest's residency to the new key: a short name, a long one, and back.
+    #[test]
+    fn an_edit_resolves_the_dimension_only_when_the_name_changed() {
+        let journal = crate::join_seq::residency::Journal::default();
+        let mut list = GuestList::default();
+        list.extend((0..6_u32).map(guest));
+        list.bind_residency(&journal, counted_key);
+        let owner =
+            |list: &GuestList, i: usize| list[i].residency.location().unwrap().owner.dimension;
+        assert!((0..6).all(|i| owner(&list, i) == mod_api::DimensionKey::OVERWORLD));
+
+        KEY_CALLS.with(|calls| calls.set(0));
+        list.update_all(|g| g.position[0] += 1.0);
+        list.update(3, |g| {
+            let same = g.dimension;
+            g.dimension = same;
+        });
+        list.update_where(
+            |g| g.conn < 4,
+            |g| g.dimension = "minecraft:overworld".into(),
+        );
+        assert_eq!(KEY_CALLS.with(std::cell::Cell::get), 0);
+
+        list.update(2, |g| g.dimension = "minecraft:the_nether".into());
+        assert_eq!(owner(&list, 2), mod_api::DimensionKey::NETHER);
+        assert!(
+            (0..6)
+                .filter(|&i| i != 2)
+                .all(|i| owner(&list, i) == mod_api::DimensionKey::OVERWORLD)
+        );
+
+        // The same name again, in a new string: no new key.
+        KEY_CALLS.with(|calls| calls.set(0));
+        list.update(2, |g| {
+            g.dimension = String::from("minecraft:the_nether").into()
+        });
+        assert_eq!(KEY_CALLS.with(std::cell::Cell::get), 0);
+        assert_eq!(owner(&list, 2), mod_api::DimensionKey::NETHER);
+
+        // A long name: a change to and from it is still seen.
+        let long = format!("pack:{}", "d".repeat(80));
+        list.update(4, |g| g.dimension = long.as_str().into());
+        assert_eq!(owner(&list, 4), mod_api::DimensionKey::END);
+        list.update(4, |g| g.position[2] += 1.0);
+        assert_eq!(owner(&list, 4), mod_api::DimensionKey::END);
+        list.update(4, |g| g.dimension = "minecraft:overworld".into());
+        assert_eq!(owner(&list, 4), mod_api::DimensionKey::OVERWORLD);
+
+        // Back from the nether, and into the end by a new value.
+        list.update(2, |g| g.dimension = "".into());
+        assert_eq!(owner(&list, 2), mod_api::DimensionKey::OVERWORLD);
+        list.update(2, |g| g.dimension = "minecraft:the_end".into());
+        assert_eq!(owner(&list, 2), mod_api::DimensionKey::END);
+        check(&list);
+    }
+
+    /// `update_where` and `update_with` edit exactly the rows they pick, in join order, and note
+    /// no write for the rows they leave alone (a pass that changes nothing marks nothing written).
+    #[test]
+    fn update_where_edits_only_the_rows_it_picks() {
+        let mut list = GuestList::default();
+        for conn in 0..20_u32 {
+            list.push(guest(conn));
+        }
+        list.drain_written(|_, _| {});
+        let mut order = Vec::new();
+        list.update_where(
+            |g| g.conn % 4 == 1,
+            |g| {
+                order.push(g.conn);
+                g.position[0] += 1.0;
+            },
+        );
+        assert_eq!(order, [1, 5, 9, 13, 17]);
+        assert!(
+            list.iter()
+                .all(|g| (g.position[0] == 1.0) == (g.conn % 4 == 1))
+        );
+        let mut written = Vec::new();
+        list.drain_written(|place, g| written.push((place, g.conn)));
+        assert_eq!(written, [(1, 1), (5, 5), (9, 9), (13, 13), (17, 17)]);
+        check(&list);
+
+        // Nothing picked: nothing written, nothing edited.
+        list.update_where(|_| false, |_| unreachable!());
+        let mut any = false;
+        list.drain_written(|_, _| any = true);
+        assert!(!any);
+
+        // `update_with` hands each picked row what the finder worked out.
+        let mut asked = 0;
+        list.update_with(
+            |g| {
+                asked += 1;
+                (g.conn < 3).then_some(f64::from(g.conn) * 10.0)
+            },
+            |g, y| g.position[1] = y,
+        );
+        assert_eq!(asked, 20);
+        assert_eq!(list[1].position[1], 10.0);
+        assert_eq!(list[2].position[1], 20.0);
+        assert_eq!(list[3].position[1], 64.0);
+
+        // An edit that changes an indexed key still reindexes, as `update` does.
+        list.update_where(|g| g.conn == 7, |g| g.conn = 700);
+        assert_eq!(list.connection_index(700), Some(7));
+        assert_eq!(list.connection_index(7), None);
     }
 
     #[test]
