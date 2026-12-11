@@ -798,7 +798,9 @@ mod tests {
     #[test]
     fn an_alias_with_a_space_is_refused() {
         let usages = vec![
-            mod_api::Command::new("tool").alias("locked reset").alias(""),
+            mod_api::Command::new("tool")
+                .alias("locked reset")
+                .alias(""),
             mod_api::Command::new("other").alias("o"),
         ];
         let (expanded, asked) = expand_aliases(usages);

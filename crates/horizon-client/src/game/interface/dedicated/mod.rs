@@ -1375,7 +1375,7 @@ fn append(to: &mut Tag, sibling: Tag) {
 }
 
 /// What the server loop keeps between ticks.
-struct ServerState {
+pub(in crate::game) struct ServerState {
     lists: Arc<Mutex<Lists>>,
     console: mpsc::Receiver<String>,
     empty_ticks: i32,
@@ -2810,6 +2810,11 @@ impl Game<'_> {
     /// dedicated server is open: the game's dispatcher is then the caller's to ask. The
     /// operators are not told of what it did (`broadcast-console-to-ops` is not the mod's).
     pub(in crate::game) fn console_builtin_for_mod(&mut self, line: &str) -> Option<Vec<String>> {
+        // The caller removed one leading slash; a second one is no console command, and
+        // `console_builtin` would remove it too.
+        if line.starts_with('/') {
+            return None;
+        }
         let lists = self.server_lists.clone()?;
         let outer = self.console_broadcast.replace(false);
         let mut taken = false;
