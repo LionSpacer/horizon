@@ -652,19 +652,23 @@ impl ItemStack {
     }
     /// The `id: level` compound of an enchantment component, as (id, level) pairs.
     fn enchantment_levels(&self, id: &str) -> Vec<(String, u32)> {
-        let Some(Tag::Compound(levels)) = self
-            .components()
-            .and_then(|c| c.as_nbt().get(&JavaString::from(id)))
-        else {
+        let Some(Tag::Compound(levels)) = self.component_value(id) else {
             return Vec::new();
         };
         levels
             .iter()
-            .filter_map(|(key, level)| match level {
-                Tag::Int(level) => u32::try_from(*level)
+            .filter_map(|(key, level)| {
+                // Vanilla's integer codec takes any integral tag; a negative level is refused.
+                let level = match level {
+                    Tag::Byte(v) => i64::from(*v),
+                    Tag::Short(v) => i64::from(*v),
+                    Tag::Int(v) => i64::from(*v),
+                    Tag::Long(v) => *v,
+                    _ => return None,
+                };
+                u32::try_from(level)
                     .ok()
-                    .map(|level| (key.to_string_lossy(), level)),
-                _ => None,
+                    .map(|level| (key.to_string_lossy(), level))
             })
             .collect()
     }
@@ -691,10 +695,21 @@ impl ItemStack {
     /// key is removed, recording a removal when the prototype sets it.
     pub fn set_tooltip_hidden(&mut self, host: &dyn crate::Host, hidden: bool) {
         const ID: &str = "minecraft:tooltip_display";
-        let own = self
-            .components()
-            .and_then(|c| c.as_nbt().get(&JavaString::from(ID)).cloned());
-        let mut display = match own.or_else(|| host.item_default_component(self.item, ID)) {
+        let own = self.component_value(ID).cloned();
+        // An explicit removal of the display stays a removal: the prototype's display is not
+        // the base then.
+        let removed = self.components().is_some_and(|c| {
+            c.as_nbt()
+                .contains_key(&JavaString::from(format!("!{ID}").as_str()))
+        });
+        let base = own.or_else(|| {
+            if removed {
+                None
+            } else {
+                host.item_default_component(self.item, ID)
+            }
+        });
+        let mut display = match base {
             Some(Tag::Compound(display)) => display,
             _ => Compound::new(),
         };
@@ -1345,6 +1360,60 @@ mod tests {
         // A removal marker reads empty.
         stack.remove_component_value("minecraft:enchantments", true);
         assert!(stack.enchantments().is_empty());
+    }
+
+    /// Byte, short and long levels read like int levels, and a patch that holds both the component and
+    /// its removal marker reads empty.
+    #[test]
+    fn enchantments_read_every_integral_level_and_honor_a_removal_marker() {
+        let mut stack = ItemStack::of(ItemKey(0));
+        let levels = Tag::compound([
+            ("minecraft:a", Tag::Byte(3)),
+            ("minecraft:b", Tag::Short(4)),
+            ("minecraft:c", Tag::Long(5)),
+            ("minecraft:d", Tag::Long(-1)),
+            ("minecraft:e", Tag::Long(i64::from(u32::MAX) + 1)),
+        ]);
+        stack
+            .set_components(
+                [("minecraft:enchantments".into(), levels.clone())]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+        assert_eq!(
+            stack.enchantments(),
+            [
+                ("minecraft:a".to_owned(), 3),
+                ("minecraft:b".to_owned(), 4),
+                ("minecraft:c".to_owned(), 5),
+            ]
+        );
+        stack
+            .set_components(
+                [
+                    ("minecraft:enchantments".into(), levels),
+                    (
+                        "!minecraft:enchantments".into(),
+                        Tag::Compound(Compound::new()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
+        assert!(stack.enchantments().is_empty());
+    }
+
+    /// A tooltip display the patch removed is not brought back from the prototype by showing the tooltip.
+    #[test]
+    fn showing_a_removed_tooltip_display_keeps_it_removed() {
+        let mut stack = ItemStack::of(ItemKey(0));
+        stack.remove_component_value("minecraft:tooltip_display", true);
+        stack.set_tooltip_hidden(&Dressed, false);
+        let patch = stack.components().unwrap().as_nbt();
+        assert!(patch.contains_key(&JavaString::from("!minecraft:tooltip_display")));
+        assert!(!patch.contains_key(&JavaString::from("minecraft:tooltip_display")));
     }
 
     /// [`TextNbt`] over items whose prototype sets a tooltip display that hides a component, and a glint

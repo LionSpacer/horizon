@@ -69,7 +69,10 @@ impl Game<'_> {
 
     /// `ItemStack.CODEC` written as SNBT, the inverse of `item_from_snbt`: the compound
     /// `{id, count, components}`. None for air, an item this world lacks, and a count the codec
-    /// does not read (outside 1 to 99), so `item_from_snbt` reads every text this writes.
+    /// does not read (outside 1 to 99), and for a stack with a string that is not valid UTF-16
+    /// (SNBT text cannot hold it). The text is the stack after the item prototype's
+    /// normalization (for example a zero damage on a durable item is not written), so reading
+    /// it back gives that normalized stack, not always an identical one.
     pub(super) fn item_to_snbt(&self, stack: &ItemStack) -> Option<String> {
         if !(1..=99).contains(&stack.count)
             || &*stack.item == "minecraft:air"
@@ -78,6 +81,23 @@ impl Game<'_> {
             return None;
         }
         let tag = horizon_items::item_nbt::item_to_nbt_with_items(stack, self.items());
+        if !valid_utf16(&tag) {
+            return None;
+        }
         Some(horizon_client::snbt::to_snbt(&tag))
+    }
+}
+
+/// Whether every string and key in `tag` is valid UTF-16: SNBT is text, and a lone surrogate
+/// would be written as U+FFFD.
+fn valid_utf16(tag: &horizon_core::nbt::Tag) -> bool {
+    use horizon_core::nbt::Tag;
+    match tag {
+        Tag::String(s) => s.to_string().is_ok(),
+        Tag::List(items) => items.iter().all(valid_utf16),
+        Tag::Compound(entries) => entries
+            .iter()
+            .all(|(key, value)| key.to_string().is_ok() && valid_utf16(value)),
+        _ => true,
     }
 }
