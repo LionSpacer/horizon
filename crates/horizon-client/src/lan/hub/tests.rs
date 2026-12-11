@@ -3811,6 +3811,38 @@ fn a_player_is_sent_their_own_list_entry_again_to_see_a_new_skin() {
     assert_eq!(rx.try_iter().count(), 0);
 }
 
+#[test]
+fn the_own_respawn_for_a_skin_names_the_level_the_player_is_in() {
+    use horizon_protocol::ids::play::clientbound as id;
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.load_timeout = 0;
+        g.dimension = "minecraft:the_nether".into();
+    });
+    assert_ne!(
+        hub.config.dimension, "minecraft:the_nether",
+        "the hub follows another level"
+    );
+    assert_eq!(hub.guest_level(1).as_deref(), Some("minecraft:the_nether"));
+    let _ = rx.try_iter().count();
+    assert!(hub.resend_own_respawn(1, 32));
+    let mut named = None;
+    for out in rx.try_iter() {
+        let crate::lan::Out::Packet(body) = out else {
+            continue;
+        };
+        let mut r = horizon_protocol::buf::Reader::new(&body);
+        if r.varint().ok() == Some(id::RESPAWN) {
+            let _dimension_type = r.varint().unwrap();
+            named = Some(r.string(64).unwrap());
+        }
+    }
+    assert_eq!(named.as_deref(), Some("minecraft:the_nether"));
+}
+
+/// A skin applied right after login, while the client is still loading its level, sends no Respawn (the
+/// vanilla client would drop its chunks and wait in "Loading terrain" for good).
+
 /// The permission level before a player has a handle: a connected guest's record, else the ops list.
 #[test]
 fn the_permission_level_is_known_before_the_player_is_placed() {

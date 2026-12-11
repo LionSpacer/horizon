@@ -13,6 +13,15 @@ const MAX_PROPERTY_NAME: usize = 64;
 const MAX_PROPERTY_VALUE: usize = 32767;
 const MAX_PROPERTY_SIGNATURE: usize = 1024;
 
+/// The sea level vanilla gives a level whose terrain is not the active one: 32 in the Nether, else 63.
+fn vanilla_sea_level(level: &str) -> i32 {
+    if level == "minecraft:the_nether" {
+        32
+    } else {
+        63
+    }
+}
+
 /// A string's length in UTF-16 code units, what the wire limits count.
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
@@ -88,12 +97,26 @@ impl Game<'_> {
         if !self.player_refresh(player) {
             return false;
         }
-        let sea_level = self.end.locator().map_or(63, |terrain| terrain.sea_level());
+        let active_sea_level = self.end.locator().map_or(63, |terrain| terrain.sea_level());
         let Some(host) = self.lan.as_mut() else {
             return false;
         };
-        host.hub.resend_own_profile(player.uuid())
-            && host.hub.resend_own_respawn(player.uuid(), sea_level)
+        // The player's own level may not be the active one: its sea level is vanilla's for the level
+        // (the Nether's is 32), the active terrain's only for the active level.
+        let sea_level = match host.hub.guest_level(player.uuid()) {
+            Some(level) if level != self.dim.id() => vanilla_sea_level(&level),
+            _ => active_sea_level,
+        };
+        let sent = host.hub.resend_own_profile(player.uuid())
+            && host.hub.resend_own_respawn(player.uuid(), sea_level);
+        // PlayerList.respawn ends with sendPlayerPermissionLevel: the operator level (the hub sent it) and the
+        // command tree again, asked of the permission nodes with the player as they are now. A nicked player
+        // reported `/core` and its sub commands missing in their client (typed blind it ran), so the tree is sent
+        // with the respawn as vanilla does.
+        if sent && let Some(conn) = self.online_player_record(player).map(|record| record.conn) {
+            self.send_tree_with_fresh_nodes(conn);
+        }
+        sent
     }
 
     /// Sends the player to every other player again (`Hub::refresh_player`).

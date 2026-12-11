@@ -5485,7 +5485,10 @@ impl Hub {
         if !self.guests[i].client_loaded() {
             return true;
         }
-        let info = self.spawn_info(i, 0, sea_level);
+        // The guest's own level, not the one the hub follows now: they may be in the Nether while the
+        // Overworld is being ticked.
+        let level = self.guests[i].dimension.as_str().to_owned();
+        let info = self.spawn_info_in(i, &level, 0, sea_level);
         self.guests.update(i, |g| {
             // The client drops its chunk cache on a Respawn: what it was sent is sent again
             // (`PlayerList.respawn` makes a new ServerPlayer with a new chunk sender).
@@ -5532,6 +5535,15 @@ impl Hub {
             g.sent_stuck = (0, 0);
         });
         true
+    }
+
+    /// The level the placed, online guest `uuid` is in (`Guest::dimension`), which may not be the one
+    /// the hub follows now.
+    pub fn guest_level(&self, uuid: u128) -> Option<String> {
+        self.guests
+            .iter()
+            .find(|g| g.uuid == uuid && g.placed && g.participates_online())
+            .map(|g| g.dimension.as_str().to_owned())
     }
 
     /// The permission level of the player `uuid`: the one a connected guest's record holds (also
