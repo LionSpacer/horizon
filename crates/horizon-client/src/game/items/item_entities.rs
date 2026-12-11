@@ -1143,11 +1143,9 @@ impl Game<'_> {
         if self.native_dropped_by_player_event(all) {
             return false;
         }
-        let Some(thrown) = horizon_client::items::take_held_drop(
-            &mut self.inventory[self.selected],
-            all,
-            false,
-        ) else {
+        let Some(thrown) =
+            horizon_client::items::take_held_drop(&mut self.inventory[self.selected], all, false)
+        else {
             return false;
         };
         self.player_drop(thrown);
