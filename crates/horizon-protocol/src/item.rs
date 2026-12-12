@@ -2287,6 +2287,20 @@ mod tests {
     }
 
     #[test]
+    fn a_palette_id_without_a_namespace_gets_its_darker_variant() {
+        let mut bare = Writer::new();
+        TrimMaterial {
+            palette_id: "gold".into(),
+            description: Tag::String("Inline material".into()),
+        }
+        .write_asset_group(&mut bare);
+        assert_eq!(
+            bare.data,
+            &b"\x04gold\x01\x0eminecraft:gold\x0bgold_darker\x08\x00\x0fInline material"[..]
+        );
+    }
+
+    #[test]
     fn components_read_past_keep_their_bytes() {
         // Vanilla 26.3's encoding (tools/test_item_wire_parity.py) of a chestplate's
         // armour trim (decoded: both holders are references), a banner's patterns

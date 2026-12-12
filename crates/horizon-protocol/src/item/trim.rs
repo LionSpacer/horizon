@@ -65,21 +65,26 @@ impl TrimMaterial {
     /// The 1.21.5 to 26.2 layout: a `MaterialAssetGroup`, its base asset suffix (the palette's path) and the
     /// darker override, a map keyed by equipment asset, then the description.
     pub(super) fn write_asset_group(&self, w: &mut Writer) {
-        let base = self
-            .palette_id
+        // A palette id with no namespace is a `minecraft:` one: both sides are compared qualified.
+        let qualified = if self.palette_id.contains(':') {
+            self.palette_id.clone()
+        } else {
+            format!("minecraft:{}", self.palette_id)
+        };
+        let base = qualified
             .split_once(':')
-            .map_or(self.palette_id.as_str(), |(_, path)| path);
+            .map_or(qualified.as_str(), |(_, path)| path);
         w.string(base);
         // The vanilla iron, gold, diamond and netherite palettes have a darker variant, keyed by the
         // equipment asset of the same name. Copper has one from 1.21.10 on (`trim_copper_darker`).
         let darker = matches!(
-            self.palette_id.as_str(),
+            qualified.as_str(),
             "minecraft:iron" | "minecraft:gold" | "minecraft:diamond" | "minecraft:netherite"
-        ) || (self.palette_id == "minecraft:copper"
+        ) || (qualified == "minecraft:copper"
             && ids::quirks_written().trim_copper_darker);
         w.varint(i32::from(darker));
         if darker {
-            w.string(&self.palette_id);
+            w.string(&qualified);
             w.string(&format!("{base}_darker"));
         }
         w.nbt(&self.description);
