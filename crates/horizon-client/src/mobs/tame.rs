@@ -590,8 +590,12 @@ impl Goal for OwnerHurt {
         m.set_ai_target(cx.w, None);
     }
 }
-/// `Wolf.wantsToAttack`: never creepers, ghasts, tame cats and parrots, or a
-/// tame wolf of the same owner.
+/// `Wolf.wantsToAttack`, in vanilla's branch order: never creepers, ghasts
+/// or armor stands; a wolf only when untame or another owner's; a player
+/// only past the PvP/team test; a tamed `AbstractHorse` of any kind (horses,
+/// donkeys, mules, llamas and trader llamas, the undead horses, camels and
+/// camel husks); and any other tamed `TamableAnimal` (cats, parrots,
+/// nautili), whoever owns it.
 fn wants_to_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
     let Who::Mob(id) = who else {
         return false;
@@ -609,8 +613,16 @@ fn wants_to_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
     match s.species {
         Species::Creeper | Species::Ghast => false,
         Species::Wolf => !s.tame || s.owner != m.extra.owner,
-        Species::Cat | Species::Parrot => !s.tame,
-        Species::Horse | Species::Donkey | Species::Mule | Species::Llama => !s.tame,
+        Species::Cat | Species::Parrot | Species::Nautilus | Species::ZombieNautilus => !s.tame,
+        Species::Horse
+        | Species::Donkey
+        | Species::Mule
+        | Species::Llama
+        | Species::TraderLlama
+        | Species::SkeletonHorse
+        | Species::ZombieHorse
+        | Species::Camel
+        | Species::CamelHusk => !s.tame,
         _ => true,
     }
 }
@@ -2438,6 +2450,78 @@ mod tests {
             outcomes,
             vec![true, false],
             "an alive attacker is avenged; a dead one is not"
+        );
+    }
+    /// `Wolf.wantsToAttack` refuses a tamed `AbstractHorse` of every kind
+    /// (undead horses, camels and trader llamas included) and any other
+    /// tamed `TamableAnimal` (nautili here), but not an untamed one.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pet_leaves_tamed_horses_and_tamable_animals_alone() {
+        use crate::health::TestLevel;
+        use crate::mobs::goals::Cx;
+        use crate::mobs::world::{test_player, with_test_world};
+        let cases = [
+            (Species::SkeletonHorse, true, false),
+            (Species::ZombieHorse, true, false),
+            (Species::SkeletonHorse, false, true),
+            (Species::Horse, true, false),
+            (Species::Camel, true, false),
+            (Species::CamelHusk, true, false),
+            (Species::TraderLlama, true, false),
+            (Species::Nautilus, true, false),
+            (Species::Nautilus, false, true),
+            (Species::ZombieNautilus, true, false),
+        ];
+        let mut outcomes = Vec::new();
+        if !with_test_world(&[], |w, _| {
+            for (species, tame, _) in cases {
+                let mut world = w.clone();
+                let p = test_player(Vec3::new(1.5, 64.0, 0.5));
+                world.player = Some(p.clone());
+                let mut wolf_kind = (*kind()).clone();
+                wolf_kind.species = Species::Wolf;
+                let mut wolf = Mob::new(1, Arc::new(wolf_kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                wolf.extra.tame = true;
+                wolf.extra.owner = Some(p.uuid);
+                let mut horse_kind = (*kind()).clone();
+                horse_kind.species = species;
+                let mut horse = Mob::new(2, Arc::new(horse_kind), Vec3::new(2.5, 64.0, 0.5), 0.0);
+                horse.extra.tame = tame;
+                let seen = [horse.seen(None, &crate::items::Items::empty())];
+                let world = crate::mobs::MobWorld {
+                    others: &seen,
+                    ..world
+                };
+                let mut p = p;
+                p.hurt_by = Some((Who::Mob(2), 5));
+                let world = crate::mobs::MobWorld {
+                    player: Some(p),
+                    ..world
+                };
+                wolf.ai.targets.add(1, OwnerHurtBy { timestamp: 0 });
+                let mut lr = TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut wolf.ai.targets);
+                goals.tick(&mut wolf, &mut cx);
+                outcomes.push(goals.is_running("OwnerHurtBy"));
+                wolf.ai.targets = goals;
+            }
+        }) {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            cases
+                .iter()
+                .map(|&(_, _, avenged)| avenged)
+                .collect::<Vec<_>>(),
+            "a tamed AbstractHorse or TamableAnimal is not avenged on; an untamed one is"
         );
     }
     /// `Cat.CatAvoidEntityGoal.canContinueToUse` is `!cat.isTame()
