@@ -375,6 +375,11 @@ impl Component {
         {
             return read_untyped_bees(r).map(Self::Raw);
         }
+        if (kind == component::ENTITY_DATA || kind == component::BLOCK_ENTITY_DATA)
+            && let Some((active, ids::Way::Up)) = ids::active()
+        {
+            return typed_entity_data_up(kind, active, r).map(Self::Raw);
+        }
         if let Some(bytes) = v1_21_5::read(kind, r)? {
             return Ok(Self::Raw(bytes));
         }
@@ -998,6 +1003,29 @@ fn typed_entity_data_down(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
     }
     w.bytes(r.since(start));
     Some(w.data)
+}
+
+/// entity_data and block_entity_data from an older client, the way back of [`typed_entity_data_down`]. From 1.21.9
+/// the client's registry id comes first and is renumbered to the pinned one (a client's type that has no pinned
+/// counterpart is refused). Before 1.21.9 the client sends a bare compound that names its type only as text, and
+/// the engine has no table from such a name to a pinned id, so that is refused instead of misread as a type id.
+fn typed_entity_data_up(kind: i32, active: &ids::Ids, r: &mut Reader) -> Result<Vec<u8>> {
+    if active.quirks.bees_without_entity_type {
+        return Err(crate::Error::new("entity data without a type id"));
+    }
+    let id = r.varint()?;
+    let start = r.position();
+    r.nbt()?;
+    let id = if kind == component::BLOCK_ENTITY_DATA {
+        active.block_entity_type.up(id)
+    } else {
+        active.entity_type.up(id)
+    }
+    .ok_or_else(|| crate::Error::new("entity data type absent from the pinned registry"))?;
+    let mut w = Writer::new();
+    w.varint(id);
+    w.bytes(r.since(start));
+    Ok(w.data)
 }
 
 /// A component patch as `DelimitedSlot` writes it (both counts, then each
@@ -2614,5 +2642,25 @@ mod tests {
             cushion.write(component::ENTITY_DATA, &mut w);
         }
         assert_eq!(w.data, [0x21, 0x0a, 0]);
+    }
+
+    /// The way back: a 1.21.10 client's pig (97) and beehive (34) are the pinned 101 and 33, once, not twice.
+    /// A client before 1.21.9 sends a bare compound, which is refused instead of read as a type id.
+    #[test]
+    fn entity_data_and_block_entity_data_from_a_client_are_renumbered_once() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let read = |version: ServerVersion, kind: i32, bytes: &[u8]| {
+            let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
+            Component::read(kind, &mut Reader::new(bytes))
+        };
+        assert!(matches!(
+            read(ServerVersion::V1_21_10, component::ENTITY_DATA, &[0x61, 0x0a, 0]),
+            Ok(Component::Raw(b)) if b == [0x65, 0x0a, 0]
+        ));
+        assert!(matches!(
+            read(ServerVersion::V1_21_10, component::BLOCK_ENTITY_DATA, &[0x22, 0x0a, 0]),
+            Ok(Component::Raw(b)) if b == [0x21, 0x0a, 0]
+        ));
+        assert!(read(ServerVersion::V1_21_8, component::ENTITY_DATA, &[0x0a, 0]).is_err());
     }
 }
