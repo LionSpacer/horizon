@@ -397,7 +397,7 @@ fn write_food(stack: &Stack, value: &Component) -> Result<Vec<u8>> {
                         // An effect 1.21.1 lacks (39, breath_of_the_nautilus) is read past and left out.
                         let id = r.varint()?;
                         let start = r.position();
-                        skip::effect_details(&mut r)?;
+                        skip::effect_details_chain(&mut r)?;
                         if let Some(id) = down_mob_effect(id) {
                             let mut value = Writer::new();
                             value.varint(id);

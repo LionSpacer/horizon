@@ -281,9 +281,19 @@ fn mob_effect(r: &mut Reader) -> Result<()> {
     effect_details(r)
 }
 /// MobEffectInstance.Details: amplifier, duration, ambient, showParticles, showIcon, then the
-/// hidden effect's Details, in a loop: a chain of hidden effects of any length is read, as the readers do that
-/// walk it without recursion.
+/// hidden effect's Details, recursively.
 pub(super) fn effect_details(r: &mut Reader) -> Result<()> {
+    let _nested = Nested::enter()?;
+    varint(r)?;
+    varint(r)?;
+    boolean(r)?;
+    boolean(r)?;
+    boolean(r)?;
+    optional(r, effect_details)
+}
+/// The same Details as [`effect_details`], the hidden effects walked in a loop with no depth limit: for the
+/// downgrade writers, whose readers accept a chain of any length that fits the packet.
+pub(super) fn effect_details_chain(r: &mut Reader) -> Result<()> {
     loop {
         varint(r)?;
         varint(r)?;
