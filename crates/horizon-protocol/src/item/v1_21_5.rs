@@ -7,7 +7,7 @@ pub(super) fn read(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
     if ids::quirks().components_before_1_21_6 {
         rewrite(kind, r, true)
     } else if kind == component::ATTRIBUTE_MODIFIERS && renumbers_attributes(ids::quirks()) {
-        attribute_ids(r).map(Some)
+        attribute_ids(r, true).map(Some)
     } else {
         Ok(None)
     }
@@ -19,7 +19,7 @@ pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
     } else if kind == component::ATTRIBUTE_MODIFIERS
         && matches!(ids::active(), Some((ids, ids::Way::Down)) if renumbers_attributes(ids.quirks))
     {
-        attribute_ids(&mut Reader::new(bytes)).ok()
+        attribute_ids(&mut Reader::new(bytes), false).ok()
     } else {
         None
     }
@@ -34,16 +34,12 @@ fn renumbers_attributes(quirks: ids::Quirks) -> bool {
 /// Attribute modifiers in the pinned layout, each attribute's id renumbered the way the active direction says
 /// (read from the 1.21.6 to 1.21.11 releases, which keep the pinned layout but number attributes their own way).
 /// Everything after the id is the same on both sides, so it is copied as it is.
-fn attribute_ids(r: &mut Reader) -> Result<Vec<u8>> {
+fn attribute_ids(r: &mut Reader, up: bool) -> Result<Vec<u8>> {
     let n = r.count(65536)?;
-    let mut w = Writer::new();
-    w.varint(n as i32);
+    let mut kept = 0;
+    let mut body = Writer::new();
     for _ in 0..n {
         let attribute = ids::attribute(r.varint()?);
-        if attribute < 0 {
-            return Err(Error::new("attribute absent from target registry"));
-        }
-        w.varint(attribute);
         let start = r.position();
         r.string(32767)?;
         r.f64()?;
@@ -56,8 +52,21 @@ fn attribute_ids(r: &mut Reader) -> Result<Vec<u8>> {
             }
             _ => return Err(Error::new("unknown attribute modifier display")),
         }
-        w.bytes(r.since(start));
+        if attribute < 0 {
+            // An attribute the older client lacks: its id would lie past that client's registry and kick it, so the
+            // modifier is left out. A client cannot send one it does not have.
+            if up {
+                return Err(Error::new("attribute absent from target registry"));
+            }
+            continue;
+        }
+        kept += 1;
+        body.varint(attribute);
+        body.bytes(r.since(start));
     }
+    let mut w = Writer::new();
+    w.varint(kept);
+    w.bytes(&body.data);
     Ok(w.data)
 }
 
@@ -298,6 +307,25 @@ mod tests {
             assert_eq!(write(component::ATTRIBUTE_MODIFIERS, &pinned), None);
         }
     }
+
+    /// An attribute the older client lacks (pinned 0, `air_drag_modifier`, is in no release before 26.2) is left out
+    /// of the list, and the modifiers around it keep their renumbered ids; the count shrinks with it.
+    #[test]
+    fn modifiers_of_attributes_the_client_lacks_are_left_out_from_1_21_6() {
+        let entry = |attribute: &str| {
+            format!("{attribute}0e6d696e6563726166743a746573744004000000000000000000")
+        };
+        let pinned = bytes(&format!("02{}{}", entry("00"), entry("03")));
+        let old = bytes(&format!("01{}", entry("02")));
+        for version in [ServerVersion::V1_21_11, ServerVersion::V26_1] {
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            assert_eq!(
+                write(component::ATTRIBUTE_MODIFIERS, &pinned),
+                Some(old.clone())
+            );
+        }
+    }
+
     fn bytes(hex: &str) -> Vec<u8> {
         (0..hex.len())
             .step_by(2)
