@@ -1891,7 +1891,8 @@ pub(crate) mod client_layout_v1_21_4 {
                         out.push((8, serializer::INT, Value::Int(state)));
                         out.push((10, serializer::BOOLEAN, Value::Bool(true)));
                     }
-                    (false, 11, _) => {}
+                    // A cleared custom block (no state) clears the flag too, or the client keeps showing the old one.
+                    (false, 11, _) => out.push((10, serializer::BOOLEAN, Value::Bool(false))),
                     (false, 12, Value::Int(y)) => out.push((9, serializer::INT, Value::Int(y))),
                     (_, index, value) => out.push((index, ser, value)),
                 }
@@ -2168,10 +2169,12 @@ pub(crate) mod client_layout_v1_21_8 {
 ///
 /// Not translated: the entity data serializers (the list of 1.20.6 and 1.21 is not in the wiki pages we have).
 pub(crate) mod client_layout_v1_20_6 {
+    #[cfg(test)]
     use super::*;
 
     /// The bytes of 1.20.6's stack (a Slot, its components read under 1.20.6's ids) at `r`, which moves past them.
     /// A stack with no components is measured alone; the stack codec only reads the ones that have some.
+    #[cfg(test)]
     pub(crate) fn slot<'a>(
         payload: &'a [u8],
         r: &mut Reader<'a>,
