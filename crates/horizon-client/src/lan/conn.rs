@@ -6078,6 +6078,7 @@ mod outgoing_budget_tests {
     /// without does not.
     #[test]
     fn a_held_send_many_of_a_watched_id_stages_in_bulk() {
+        let _watch = crate::lan::outgoing_watch::test_lock();
         let run = |bodies: &[Vec<u8>]| {
             let s = sender(Framing::Network(None));
             let _hold = Holding::start();
