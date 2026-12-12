@@ -149,6 +149,9 @@ pub(super) fn entity_data(kind: Option<i32>, data: &mut play::SetEntityData) {
     }
 }
 
+/// EquipmentSlot.SADDLE, the saddle slot of set_equipment in 26.3 (and 1.21.5 and later). Up to 1.21.4 there is none.
+const SADDLE_SLOT: u8 = 7;
+
 /// The entity data a client through 1.21.4 reads for a pig's or strider's saddle, from a set_equipment in 26.3's layout
 /// (`payload`, for an entity of `kind`). Clients 1.20.2 to 1.21.4 keep the saddle in a boolean (`DATA_SADDLE_ID`): index
 /// 17 on a pig and 19 on a strider (counted by hierarchy, the same in those releases). It is set while the saddle slot
