@@ -85,6 +85,9 @@ pub struct ClientSession {
     /// The entities the client was sent, by network id: their pinned type and UUID, for the older
     /// releases' entity data and 26.1's spectating by UUID.
     entities: Mutex<HashMap<i32, (i32, u128)>>,
+    /// Up to 1.21.4, per horse-like entity: its flags byte without the saddle bit, and whether it is saddled (26.3
+    /// sends the saddle as an equipment slot, those clients read a bit of the flags).
+    horse_saddles: Mutex<HashMap<i32, (i8, bool)>>,
     /// The hotbar slot the client holds (0..=8), for the swap a 1.21.3 client's `pick_item` becomes.
     held: AtomicU8,
     /// Pinned ids -> the client's of the synchronised registries that lost entries its release lacks
@@ -212,6 +215,7 @@ impl ClientSession {
             place: Mutex::new(Place::default()),
             teleports: Mutex::new(VecDeque::new()),
             entities: Mutex::new(HashMap::new()),
+            horse_saddles: Mutex::new(HashMap::new()),
             held: AtomicU8::new(0),
             synced: Mutex::new(Arc::default()),
             accepted: Mutex::new(None),
@@ -643,6 +647,40 @@ impl ClientSession {
                 return Ok((sent, extra));
             }
         }
+        // Up to 1.21.4 a horse's, donkey's, mule's and camel's saddle is a bit of its flags byte, not a slot: the flags
+        // follow the set_equipment, whose saddle slot those clients never read.
+        if id == cb::SET_EQUIPMENT
+            && self.version.at_most(ServerVersion::V1_21_4)
+            && let Some(ids) = self.version.ids()
+            && let Ok(entity) = Reader::new(payload).varint()
+            && let Some(mapped) = self.version.clientbound_id_down(state, cb::SET_ENTITY_DATA)
+        {
+            let kind = self
+                .entities
+                .lock()
+                .unwrap()
+                .get(&entity)
+                .map(|&(kind, _)| kind);
+            if step_1_21_4::is_saddled_by_flags(kind)
+                && let Some((horse, saddled)) = step_1_21_4::saddle_slot(payload)
+            {
+                let flags = {
+                    let mut horses = self.horse_saddles.lock().unwrap();
+                    let entry = horses.entry(horse).or_insert((0, false));
+                    entry.1 = saddled;
+                    entry.0
+                        | if saddled {
+                            step_1_21_4::HORSE_SADDLED_BIT
+                        } else {
+                            0
+                        }
+                };
+                let mut w = Writer::new();
+                w.varint(mapped);
+                w.bytes(&step_1_21_4::horse_flags_data(ids, horse, flags));
+                return Ok((self.clientbound_in(state, body)?, vec![w.data]));
+            }
+        }
         Ok((self.clientbound_in(state, body)?, Vec::new()))
     }
 
@@ -825,6 +863,12 @@ impl ClientSession {
                 for id in &r.ids {
                     entities.remove(id);
                 }
+                if self.version.at_most(ServerVersion::V1_21_4) {
+                    let mut horses = self.horse_saddles.lock().unwrap();
+                    for id in &r.ids {
+                        horses.remove(id);
+                    }
+                }
             }
             // The local player is never sent an add_entity: its entity data still needs the player's step.
             play::Clientbound::Login(l) => {
@@ -850,6 +894,21 @@ impl ClientSession {
                 // 1.21.5's indexes go back to 1.21.4's last.
                 if self.version.at_most(ServerVersion::V1_21_4) {
                     step_1_21_4::entity_data(kind, d);
+                }
+                // A horse's saddle is a bit of its flags: keep the other bits and set that one while it is saddled.
+                if self.version.at_most(ServerVersion::V1_21_4)
+                    && step_1_21_4::is_saddled_by_flags(kind)
+                {
+                    let mut horses = self.horse_saddles.lock().unwrap();
+                    let entry = horses.entry(d.id).or_insert((0, false));
+                    for (index, _, value) in &mut d.values {
+                        if let (17, Value::Byte(flags)) = (*index, &mut *value) {
+                            entry.0 = *flags & !step_1_21_4::HORSE_SADDLED_BIT;
+                            if entry.1 {
+                                *flags |= step_1_21_4::HORSE_SADDLED_BIT;
+                            }
+                        }
+                    }
                 }
                 if self.version.at_most(ServerVersion::V1_21_3) {
                     step_1_21_3::entity_data(kind, d);
