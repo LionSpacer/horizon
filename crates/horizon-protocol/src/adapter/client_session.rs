@@ -1026,6 +1026,11 @@ impl ClientSession {
                 step_1_21_6::Out::Dropped => return Ok(None),
             }
         }
+        // 1.21.4 added move_vehicle's on_ground byte last; through 1.21.3 the client sends the position and the two
+        // angles only. The pinned layout wants the byte, set as the boats' own moves are sent (on the ground).
+        if v.at_most(ServerVersion::V1_21_3) && (state, pinned) == (State::Play, sb::MOVE_VEHICLE) {
+            payload.push(1);
+        }
         if v.at_most(ServerVersion::V1_21_11) && (state, pinned) == (State::Play, sb::INTERACT) {
             let mut r = Reader::new(&payload);
             let _entity = r.varint()?;
@@ -2310,6 +2315,32 @@ mod tests {
             play::Clientbound::RemoveMobEffect(play::RemoveMobEffect { id: 1, effect: 39 })
                 .encode();
         assert_eq!(s.clientbound(&removed).unwrap(), None);
+    }
+
+    /// A 1.21.3 client's move_vehicle is three doubles and two floats (vanilla's ServerboundMoveVehiclePacket,
+    /// read by hand): no on_ground byte, which 26.3's layout ends with.
+    #[test]
+    fn a_1_21_3_clients_move_vehicle_gets_the_on_ground_byte() {
+        let s = ClientSession::new(ServerVersion::V1_21_3);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        let old_id = ServerVersion::V1_21_3
+            .serverbound_id(State::Play, packet_ids::play::serverbound::MOVE_VEHICLE)
+            .unwrap();
+        let mut w = Writer::new();
+        for x in [1.5, -3.0, 4.5] {
+            w.f64(x);
+        }
+        w.f32(90.0);
+        w.f32(-10.0);
+        let (id, payload) = s.serverbound(old_id, w.data).unwrap().unwrap();
+        assert_eq!(id, packet_ids::play::serverbound::MOVE_VEHICLE);
+        match play::Serverbound::decode(id, &payload).unwrap() {
+            play::Serverbound::MoveVehicle(p) => {
+                assert_eq!(p.position, [1.5, -3.0, 4.5]);
+                assert_eq!((p.yaw, p.pitch, p.on_ground), (90.0, -10.0, true));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
