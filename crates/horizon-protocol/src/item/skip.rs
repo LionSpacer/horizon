@@ -281,15 +281,19 @@ fn mob_effect(r: &mut Reader) -> Result<()> {
     effect_details(r)
 }
 /// MobEffectInstance.Details: amplifier, duration, ambient, showParticles, showIcon, then the
-/// hidden effect's Details, recursively.
+/// hidden effect's Details, in a loop: a chain of hidden effects of any length is read, as the readers do that
+/// walk it without recursion.
 pub(super) fn effect_details(r: &mut Reader) -> Result<()> {
-    let _nested = Nested::enter()?;
-    varint(r)?;
-    varint(r)?;
-    boolean(r)?;
-    boolean(r)?;
-    boolean(r)?;
-    optional(r, effect_details)
+    loop {
+        varint(r)?;
+        varint(r)?;
+        boolean(r)?;
+        boolean(r)?;
+        boolean(r)?;
+        if !r.bool()? {
+            return Ok(());
+        }
+    }
 }
 /// ConsumeEffect.STREAM_CODEC: the consume_effect_type id, then that type's fields.
 pub(super) fn consume_effect(r: &mut Reader) -> Result<()> {
