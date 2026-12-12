@@ -555,6 +555,27 @@ mod tests {
     }
 
     #[test]
+    fn attack_animation_is_written_to_26_2_as_its_swing_animation() {
+        use crate::buf::{Codec, Writer};
+        use crate::item::{Component, Slot, Stack};
+        let ids = crate::adapter::ServerVersion::V26_2.ids().unwrap();
+        // A stone with a custom attack_animation (40, a SwingAnimation: type 1, duration 6) and a custom
+        // interact_animation (41), which 26.2 lacks. 26.2 reads one swing_animation (40) and no more.
+        let mut stack = Stack::new(1, 1);
+        stack.added = vec![
+            (40, Component::Raw(vec![1, 6])),
+            (41, Component::Raw(vec![0, 6])),
+        ];
+        let mut w = Writer::new();
+        {
+            let _down = renumbering(ids, Way::Down);
+            Slot::write(&Some(stack), &mut w);
+        }
+        // Count, item, one added component, none removed, swing_animation (40) with its value.
+        assert_eq!(w.data, [1, 1, 1, 0, 40, 1, 6]);
+    }
+
+    #[test]
     fn components_whose_layout_changed_are_read_in_the_servers() {
         use crate::buf::{Codec, Reader};
         use crate::item::{Component, Slot};
