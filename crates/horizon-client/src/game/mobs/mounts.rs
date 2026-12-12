@@ -2280,6 +2280,99 @@ mod tests {
         );
     }
 
+    /// `AbstractChestedHorse.mobInteract`: a baby llama while either hand
+    /// holds a golden dandelion skips `fedFood` (and anger/chest) and goes
+    /// to `Animal.mobInteract`: wheat in the acting hand is used up and the
+    /// baby ages by a tenth of the time left (120 s at -24000, forced),
+    /// with no temper, heal or sound -- the same wheat without the
+    /// dandelion goes through `handleEating` (+10 s). An age-locked baby
+    /// cannot age up, so the guarded wheat passes; a guarded chest is
+    /// never equipped; and a golden dandelion in the main hand during the
+    /// 40-tick age-lock cooldown does not make an untamed baby mad.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guarded_baby_llama_ages_through_animal_and_is_not_made_mad() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        mount(&mut game, "minecraft:llama", 1, [0.5, 64.0, 0.5], 9);
+        game.mobs[0].extra.age = -24000;
+        game.offhand = Some(ItemStack::new("minecraft:golden_dandelion", 1));
+        let (used, shown) = equip(&mut game, "minecraft:wheat");
+        assert!(
+            used,
+            "offhand dandelion: Animal still feeds the guarded baby: {shown:?}"
+        );
+        assert_eq!(
+            game.mobs[0].extra.age, -21600,
+            "a tenth of the 1200 s left: ageUp(120, forced)"
+        );
+        assert_eq!(game.mobs[0].extra.forced_age, 2400, "the forced delta");
+        assert_eq!(game.mobs[0].extra.forced_age_timer, 40);
+        assert_eq!(equine::temper(&game.mobs[0]), 0, "no fedFood temper");
+        assert!(!game.mobs[0].extra.chested, "no chest");
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert!(shown.sounds.is_empty(), "no eating sound: {shown:?}");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "one wheat is used up"
+        );
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.forced_age = 0;
+        game.mobs[0].extra.forced_age_timer = 0;
+        game.offhand = None;
+        let (used, _) = equip(&mut game, "minecraft:wheat");
+        assert!(used, "without the dandelion the baby eats the wheat");
+        assert_eq!(game.mobs[0].extra.age, -23800, "wheat ages a llama by 10 s");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "one wheat is consumed"
+        );
+
+        // An age-locked baby cannot age up: the guarded wheat passes.
+        mount(&mut game, "minecraft:llama", 2, [2.5, 64.0, 2.5], 13);
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.age_locked = true;
+        game.offhand = Some(ItemStack::new("minecraft:golden_dandelion", 1));
+        let (used, shown) = equip(&mut game, "minecraft:wheat");
+        assert!(!used, "a locked baby ages not at all: {shown:?}");
+        assert_eq!(game.mobs[0].extra.age, -24000);
+        assert_eq!(game.mobs[0].extra.forced_age, 0);
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "the wheat is kept"
+        );
+
+        // A guarded baby clicked with a chest is never chested.
+        mount(&mut game, "minecraft:llama", 3, [4.5, 64.0, 4.5], 17);
+        game.mobs[0].extra.age = -24000;
+        let (used, _) = equip(&mut game, "minecraft:chest");
+        assert!(!used, "the chest branch is skipped too");
+        assert!(!game.mobs[0].extra.chested, "no chest is equipped");
+
+        mount(&mut game, "minecraft:llama", 4, [6.5, 64.0, 6.5], 13);
+        game.offhand = None;
+        game.mobs[0].extra.tame = false;
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.age_lock_particle_timer = 40;
+        let (used, shown) = equip(&mut game, "minecraft:golden_dandelion");
+        assert!(
+            !used,
+            "a cooldown dandelion takes the super path, not the mad branch: {shown:?}"
+        );
+        assert!(shown.sounds.is_empty(), "no angry sound: {shown:?}");
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "the dandelion is kept"
+        );
+    }
+
     /// `LivingEntity.onEquipItem`: a saddle or horse armour plays its equip sound
     /// at pitch `1.0F`, at the mount's feet, seeded with the mount's own random's
     /// `nextLong`. A chest's sound is `AbstractChestedHorse.playChestEquipsSound`'s,

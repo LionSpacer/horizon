@@ -129,7 +129,22 @@ impl Game<'_> {
             return true;
         }
         let open_inventory = !baby && tamed && sneaking;
-        if !vehicle && !open_inventory && !item.is_empty() {
+        // AbstractChestedHorse.mobInteract's prologue: a baby while the
+        // player holds a golden dandelion in either hand
+        // (`LivingEntity.isHolding`, both hands) goes straight to
+        // `AbstractHorse.mobInteract` -- no `fedFood`, anger or chest.
+        // A baby fed there still ages through `Animal.mobInteract` below.
+        let holding_dandelion = item == "minecraft:golden_dandelion"
+            || self
+                .inventory
+                .get(self.selected)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| &*s.item == "minecraft:golden_dandelion")
+            || self
+                .offhand
+                .as_ref()
+                .is_some_and(|s| &*s.item == "minecraft:golden_dandelion");
+        if !vehicle && !open_inventory && !(baby && holding_dandelion) && !item.is_empty() {
             if self.mobs[index].kind.food.iter().any(|f| f == item) {
                 return self.feed_llama(index, item);
             }
@@ -146,8 +161,24 @@ impl Game<'_> {
                 return true;
             }
         }
-        // AbstractHorse.mobInteract.
+        // AbstractHorse.mobInteract: a vehicle or a baby goes to
+        // `Animal.mobInteract`. A baby that can still age up, clicked with
+        // its food in the acting hand, is fed there: the item is used up
+        // and `ageUp` adds a tenth of the time left (`forced`), with no
+        // temper, heal, particles or sound -- those are `fedFood`'s alone,
+        // and a llama's eating sound is `Animal`'s empty one. The guarded
+        // baby and a ridden baby both reach `Animal` this way; anything
+        // else passes.
         if vehicle || baby {
+            if baby
+                && horizon_client::mobs::ai::can_age_up(m)
+                && m.kind.food.iter().any(|f| f == item)
+            {
+                let secs = (-m.extra.age / 20) as f32 * 0.1;
+                horizon_client::mobs::ai::age_up(&mut self.mobs[index], secs as i32, true);
+                self.consume_held();
+                return true;
+            }
             return false;
         }
         if tamed && sneaking {
