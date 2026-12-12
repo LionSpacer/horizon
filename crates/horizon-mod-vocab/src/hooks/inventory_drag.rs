@@ -10,7 +10,9 @@ pub trait Hooks {
     /// cursor. Set `canceled` and nothing moves: the drag ends empty, and the whole menu and the
     /// cursor go back to the player's client. A drag that is not canceled goes on exactly as
     /// before. The start and each slot added are not asked. A spectator's or a dead player's drag is
-    /// not asked. Server-side.
+    /// not asked. A drag over another player's workstation opened as a view
+    /// (`open_player_view`) is not asked: the view's slots belong to the target's own menu, which this
+    /// hook does not read, so a mod that must keep a view read-only cancels it in `menu_click`. Server-side.
     ///
     /// `inventory_drag(host, event)` is the drag counterpart of `container_click` and `menu_click`.
     /// A menu that must stay as it is cancels every drag, and a guard that keeps stacks out of
