@@ -307,13 +307,18 @@ fn text_json(tag: &Tag) -> Json {
 }
 
 /// Chunk biomes, 1.21.5's layout to 1.21.4's (the mirror of `translate::client_layout_v1_21_4::chunks_biomes_up`).
+/// The packet is a list of columns in both: a VarInt count, then each column's ChunkPos (a long) and its biome
+/// containers (a byte array). Only the containers change.
 fn chunks_biomes_down(payload: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let mut w = Writer::new();
-    w.i32(r.i32()?);
-    w.i32(r.i32()?);
-    let data = r.byte_array(r.remaining())?;
-    w.byte_array(&sections_down(&data, true)?);
+    let n = r.count(r.remaining())?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        w.i64(r.i64()?);
+        let data = r.byte_array(2_097_152)?;
+        w.byte_array(&sections_down(&data, true)?);
+    }
     w.bytes(r.rest());
     Ok(w.data)
 }
@@ -853,8 +858,8 @@ mod tests {
             biomes.i64(3);
         }
         let mut w = Writer::new();
-        w.i32(4);
-        w.i32(-1);
+        w.varint(1);
+        w.i64(-4_294_967_292); // the column (4, -1): x in the low 32 bits, z in the high 32
         w.byte_array(&biomes.data);
         let newer = w.data;
         let older = clientbound(State::Play, id, &newer).unwrap().unwrap();
@@ -862,6 +867,33 @@ mod tests {
         assert_eq!(
             translate::client_layout_v1_21_4::chunks_biomes_up(&older).unwrap(),
             newer
+        );
+    }
+
+    /// 1.21.4 reads a VarInt count, then per column a long (the ChunkPos) and a byte array with the biome containers.
+    /// One column at (4, -1), one section of the single biome 2 (bits 0, no data array in 1.21.5): the 1.21.4 container
+    /// gets its data array's length, 0, after the biome.
+    #[test]
+    fn chunk_biomes_is_a_list_for_1_21_4() {
+        let mut biomes = Writer::new();
+        biomes.u8(0);
+        biomes.varint(2);
+        let mut w = Writer::new();
+        w.varint(1);
+        w.i64(-4_294_967_292);
+        w.byte_array(&biomes.data);
+        let older = clientbound(
+            State::Play,
+            packet_ids::play::clientbound::CHUNKS_BIOMES,
+            &w.data,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            older,
+            vec![
+                0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x04, 0x03, 0x00, 0x02, 0x00
+            ]
         );
     }
 
