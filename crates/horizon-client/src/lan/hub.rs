@@ -5626,6 +5626,9 @@ impl Hub {
             g.sent_shoulders = [None; 2];
             g.sent_stuck = (0, 0);
         });
+        // `PlayerList.respawn` ends with `sendPlayerPermissionLevel`: the new client player has no operator level
+        // yet (the command tree follows from the caller, which asks the permission nodes).
+        self.send_level_event(i);
         true
     }
 
