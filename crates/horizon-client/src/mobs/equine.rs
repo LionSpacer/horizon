@@ -535,6 +535,17 @@ impl Goal for RunAroundLikeCrazy {
         if m.extra.tame || !buck_roll(m) {
             return;
         }
+        // `RunAroundLikeCrazyGoal.tick`: `getFirstPassenger` — nobody aboard
+        // ends the tick, and a passenger who is not a player is ejected (with
+        // `makeMad` and entity event 6) with no temper roll at all. A horse
+        // carries one passenger, so the player rider (`rider`) and a mob
+        // passenger (`extra.rider`) never share its back.
+        if m.rider.is_none() {
+            if m.extra.rider.is_some() {
+                eject_rider(m, cx.events);
+            }
+            return;
+        }
         let temper = temper(m);
         if m.random
             .next_int_bound(max_temper(m.species()))
@@ -552,12 +563,17 @@ impl Goal for RunAroundLikeCrazy {
         refuse_rider(m, cx.events);
     }
 }
+/// `RunAroundLikeCrazyGoal.tick`'s shared tail: `ejectPassengers()` (the
+/// rider thrown off, with entity event 6) and `makeMad`.
+fn eject_rider(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    events.push(MobEvent::Buck { mob: m.id });
+    make_mad(m, events);
+}
 /// `RunAroundLikeCrazyGoal.tick`'s failed taming: `modifyTemper(5)`, the
 /// rider thrown off (with entity event 6) and `makeMad`.
 pub fn refuse_rider(m: &mut Mob, events: &mut Vec<MobEvent>) {
     modify_temper(m, 5);
-    events.push(MobEvent::Buck { mob: m.id });
-    make_mad(m, events);
+    eject_rider(m, events);
 }
 /// `AbstractHorse.standIfPossible`: `setStanding(20)` (which also stops the
 /// eating) when `canPerformRearing`.
@@ -1413,6 +1429,8 @@ mod tests {
                     ..world.clone()
                 };
                 let mut m = horse(Species::Horse);
+                // A player aboard: `getFirstPassenger instanceof Player`.
+                m.rider = Some(Rider::default());
                 m.extra.equine_temper = 100;
                 m.random = horizon_core::random::EntityRandom::own(LegacyRandom::new(seed));
                 let mut test_level = crate::health::TestLevel::new(0);
@@ -1512,6 +1530,55 @@ mod tests {
         m.extra.equine_temper = 98;
         refuse_rider(&mut m, &mut Vec::new());
         assert_eq!(temper(&m), max_temper(Species::Horse));
+    }
+
+    /// `RunAroundLikeCrazyGoal.tick`: the first passenger is not a player, so
+    /// the rider is ejected untamed (`ejectPassengers` + `makeMad` + event 6)
+    /// and no temper is rolled or added, however tameable the horse is.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_rider_is_ejected_untamed_without_a_temper_roll() {
+        use horizon_core::random::{LegacyRandom, RandomSource};
+        assert!(crate::mobs::world::with_test_world(&[], |world, _| {
+            let seed = (0..1000)
+                .find(|seed| LegacyRandom::new(*seed).next_int_bound(50) == Ok(0))
+                .unwrap();
+            let mut m = horse(Species::Horse);
+            m.extra.rider = Some(9);
+            // Below the maximum, so a stray `modifyTemper(5)` cannot hide
+            // behind the clamp at 100.
+            m.extra.equine_temper = 20;
+            m.random.set_seed(seed);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let level = &mut test_level.level();
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: world,
+                level,
+                events: &mut events,
+            };
+            RunAroundLikeCrazy::new().tick(&mut m, &mut cx);
+            assert!(!m.extra.tame, "a mob rider never tames the horse");
+            assert_eq!(temper(&m), 20, "no temper is added either");
+            assert!(
+                matches!(events.first(), Some(MobEvent::Buck { mob: 1 })),
+                "the rider is ejected: {events:?}"
+            );
+            // Independent expectation, not the `eject_rider` helper under
+            // test: the buck roll, then `makeMad`'s angry-sound pitch (two
+            // `next_float` draws for an adult horse; `standIfPossible`
+            // draws nothing). If the ejection stops calling `makeMad`,
+            // this continuation no longer matches.
+            let mut probe = LegacyRandom::new(seed);
+            assert_eq!(probe.next_int_bound(50).unwrap(), 0);
+            probe.next_float();
+            probe.next_float();
+            assert_eq!(
+                m.random.next_long(),
+                probe.next_long(),
+                "the buck roll and the ejection's draws only, no temper roll"
+            );
+        }));
     }
 
     /// The existing goal reads the loaded counter; only its failed attempt
