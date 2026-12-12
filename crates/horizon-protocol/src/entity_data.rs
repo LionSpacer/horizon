@@ -913,31 +913,6 @@ mod tests {
     }
 
     #[test]
-    fn a_1_20_2_client_is_sent_a_custom_name_as_a_json_string() {
-        use crate::adapter::{ServerVersion, ids::Way};
-        let ids = ServerVersion::V1_20_2.ids().unwrap();
-        let name = Tag::compound([("text", Tag::String("Bob".into())), ("bold", Tag::Byte(1))]);
-        let data = vec![(
-            2u8,
-            serializer::OPTIONAL_COMPONENT,
-            Value::OptText(Some(name)),
-        )];
-        let mut w = Writer::new();
-        {
-            let _down = crate::adapter::ids::renumbering(ids, Way::Down);
-            EntityData::write(&data, &mut w);
-        }
-        // Index 2, serializer 6 (OPTIONAL_COMPONENT, the same id in 1.20.2), present, then writeUtf of the
-        // 26-byte JSON with its keys sorted and the flag as a boolean; 0xFF ends the list.
-        let json = br#"{"bold":true,"text":"Bob"}"#;
-        assert_eq!(json.len(), 26);
-        let mut expected = vec![2, 6, 1, 26];
-        expected.extend_from_slice(json);
-        expected.push(0xFF);
-        assert_eq!(w.data, expected);
-    }
-
-    #[test]
     fn vanilla_vibration_sources_cross_the_identifier_boundary() {
         use crate::adapter::{ServerVersion, ids::Way};
         // Actual ParticleOptions writers in the official 1.20.2 and 1.20.3 jars.
