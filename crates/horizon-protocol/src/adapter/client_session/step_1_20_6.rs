@@ -10,7 +10,7 @@
 use crate::{
     Result, State,
     adapter::ids::Ids,
-    buf::{Codec, Reader, Writer},
+    buf::{Reader, Writer},
     ids as packet_ids,
 };
 
