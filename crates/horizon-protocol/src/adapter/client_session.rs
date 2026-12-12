@@ -2863,7 +2863,8 @@ mod tests {
         let flags = |value: i8| {
             play::Clientbound::SetEntityData(play::SetEntityData {
                 id: 42,
-                values: vec![(17, serializer::BYTE, Value::Byte(value))],
+                // 26.3's index of the horse flags: 26.1 inserted a second AgeableMob boolean before it (17 in 1.21.4).
+                values: vec![(18, serializer::BYTE, Value::Byte(value))],
             })
             .encode()
         };
