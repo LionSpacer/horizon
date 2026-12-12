@@ -2617,14 +2617,24 @@ impl Game<'_> {
         if host.hub.guest(conn).is_none() {
             return false;
         }
+        let secret = self.native_commands.secret(line);
         let previous = std::mem::replace(&mut self.ui.registries.permission, permission);
         // A gated path the node refuses goes to the run, which answers it as an unknown command.
+        let mut ran = true;
         if self.native_line_refused(line, permission)
             || !self.run_registered_player_command(line, permission)
         {
-            self.run_command(line);
+            ran = self.run_command(line);
         }
         self.ui.registries.permission = previous;
+        // The control path captures the feedback: a failed secret line must not echo its text.
+        if !ran
+            && secret
+            && let Some(captured) = self.chat_capture.as_mut()
+        {
+            captured.clear();
+            captured.push(Text::literal(SECRET_INPUT_FAILED));
+        }
         true
     }
 }
