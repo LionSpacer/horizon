@@ -672,8 +672,10 @@ impl ItemStack {
                     Tag::Long(v) => *v,
                     _ => return None,
                 };
+                // The engine's level codec takes 1 to 255 and drops a level outside it.
                 u32::try_from(level)
                     .ok()
+                    .filter(|level| (1..=255).contains(level))
                     .map(|level| (key.to_string_lossy(), level))
             })
             .collect()
