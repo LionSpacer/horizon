@@ -134,6 +134,10 @@ fn studio_freecam_movement_key(key: KeyCode) -> bool {
     )
 }
 
+/// A gameplay tick's stick: the move vector, the one-tick square-movement opt-out, and the keys a
+/// stock stick holds (`Keys::stick`).
+pub(super) type TickMove = (Option<[f32; 2]>, bool, Option<[bool; 4]>);
+
 impl Game<'_> {
     /// Keep the held-key state of toggled sneak and sprint in step with their mapping.
     /// `KeyMapping.resetToggleKeys`: every toggle mapping up, and the latched sneak and sprint
@@ -672,9 +676,15 @@ impl Game<'_> {
         }
     }
 
-    /// The gameplay tick's stick and its one-tick square-movement opt-out.
-    pub(super) fn input_move_for_tick(&self, external_server: bool) -> (Option<[f32; 2]>, bool) {
+    /// The gameplay tick's stick, its one-tick square-movement opt-out and the keys a stock stick
+    /// holds (`Keys::stick`).
+    pub(super) fn input_move_for_tick(&self, external_server: bool) -> TickMove {
         self.pad_move_for_tick(external_server)
+    }
+
+    /// The gameplay tick doesn't take the stick (`pad_stick_rest`).
+    pub(super) fn input_move_rest(&self) {
+        self.pad_stick_rest();
     }
 
     /// Read the actual session, not the last server's reconnect address.
@@ -773,10 +783,13 @@ impl Game<'_> {
         if self.keys.raw(&key) {
             return true;
         }
-        let Some(stick) = self.input_move() else {
-            return false;
+        // The pad's as the last tick moved and sent them; another source's by its own heading.
+        let [forward, backward, left, right] = match &self.input_source {
+            None => self.pad_movement_keys(),
+            Some(_) => self
+                .input_move()
+                .map_or([false; 4], horizon_client::gamepad::eight_direction_keys),
         };
-        let [forward, backward, left, right] = horizon_client::gamepad::eight_direction_keys(stick);
         match key {
             KeyCode::KeyW => forward,
             KeyCode::KeyS => backward,
