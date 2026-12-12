@@ -160,6 +160,8 @@ pub(super) fn minecart_display_up_to_1_21_4(
     if !kind.is_some_and(|kind| translate::client_layout_v1_21_4::MINECARTS.contains(&kind)) {
         return;
     }
+    let command_block =
+        kind == Some(crate::adapter::pinned_ids::entity_type::COMMAND_BLOCK_MINECART);
     for (index, _, value) in &mut data.values {
         match (*index, value) {
             (8, crate::entity_data::Value::Int(state)) => {
@@ -168,6 +170,8 @@ pub(super) fn minecart_display_up_to_1_21_4(
             }
             (9, _) => *index = 12,
             (10, _) => *index = 13,
+            // A command block minecart's command and last output follow the display: 13 and 14 become 14 and 15.
+            (13 | 14, _) if command_block => *index += 1,
             _ => {}
         }
     }
@@ -1054,6 +1058,25 @@ mod tests {
                 (13, serializer::BOOLEAN, Value::Bool(true)),
             ]
         );
+    }
+
+    #[test]
+    fn a_command_block_minecart_s_fields_follow_the_display_through_1_21_4() {
+        let ids = ServerVersion::V1_20_2.ids().unwrap();
+        let mut d = play::SetEntityData {
+            id: 1,
+            values: vec![
+                (13, serializer::STRING, Value::String("say hi".into())),
+                (14, serializer::STRING, Value::String(String::new())),
+            ],
+        };
+        minecart_display_up_to_1_21_4(
+            ids,
+            Some(crate::adapter::pinned_ids::entity_type::COMMAND_BLOCK_MINECART),
+            &mut d,
+        );
+        assert_eq!(d.values[0].0, 14);
+        assert_eq!(d.values[1].0, 15);
     }
 
     #[test]
