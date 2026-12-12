@@ -68,3 +68,16 @@ level-dependent shape inputs come from the actual level. To query the
 stored block, first read `level.block_state(host, pos)` and pass that state.
 This server read returns block-local boxes, or `None` for a
 stale handle, closed level or client. Parked levels are supported.
+
+## Ambient block effects
+
+`block_animate_tick` is vanilla's `Block.animateTick`: each client tick the
+client picks 667 positions within 16 blocks of the player and 667 within 32,
+and a listening mod is told each loaded pick's block `state` and `pos`, air
+and stone included. Check the state first and answer fast. The event's `random` is a
+copy of the client's animate random as the pick found it; drawing from it does
+not move vanilla's stream, so listening changes no vanilla particle or
+selection. Picks are told after the tick's vanilla animate ticks, in pick
+order, with the state each pick found; add ambient particles with
+`add_particle` and play sounds through the `ClientHost`. A screen scene's
+picks are not told.
