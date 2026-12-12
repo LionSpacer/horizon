@@ -106,6 +106,9 @@ impl Codec<Vec<NetOffer>> for Offers {
             for (kind, value) in components {
                 w.varint(if older { ids::component(*kind) } else { *kind });
                 crate::item::write_value(*kind, value, w);
+                if crate::item::has_tooltip_flag(*kind) {
+                    w.bool(true);
+                }
             }
         }
         w.varint(v.len() as i32);
