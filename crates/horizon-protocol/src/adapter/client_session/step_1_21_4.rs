@@ -149,34 +149,6 @@ pub(super) fn entity_data(kind: Option<i32>, data: &mut play::SetEntityData) {
     }
 }
 
-/// A minecart's display in the indexes of 1.20.2 to 1.21.4, after [`entity_data`]. Those releases have the vehicle's
-/// shaking before the display (hurt and its direction, ints, and the damage, a float, at 8 to 10), so 1.21.4's block (8),
-/// offset (9) and custom flag (10) move to 11, 12 and 13: at 10 the client expects a float, and a boolean there kicks it.
-/// The block is renumbered into the client's states. Other kinds are left alone.
-pub(super) fn minecart_display_up_to_1_21_4(
-    ids: &Ids,
-    kind: Option<i32>,
-    data: &mut play::SetEntityData,
-) {
-    if !kind.is_some_and(|kind| translate::client_layout_v1_21_4::MINECARTS.contains(&kind)) {
-        return;
-    }
-    for (index, _, value) in &mut data.values {
-        match (*index, value) {
-            (8, crate::entity_data::Value::Int(state)) => {
-                *state = super::state_down(ids, *state);
-                *index = 11;
-            }
-            (9, _) => *index = 12,
-            (10, _) => *index = 13,
-            _ => {}
-        }
-    }
-}
-
-/// EquipmentSlot.SADDLE, the saddle slot of set_equipment in 26.3 (and 1.21.5 and later). Up to 1.21.4 there is none.
-const SADDLE_SLOT: u8 = 7;
-
 /// The entity data a client through 1.21.4 reads for a pig's or strider's saddle, from a set_equipment in 26.3's layout
 /// (`payload`, for an entity of `kind`). Clients 1.20.2 to 1.21.4 keep the saddle in a boolean (`DATA_SADDLE_ID`): index
 /// 17 on a pig and 19 on a strider (counted by hierarchy, the same in those releases). It is set while the saddle slot
