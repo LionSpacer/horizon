@@ -1039,6 +1039,13 @@ fn older_layout(kind: i32, r: &mut Reader) -> Result<Older> {
             w.string(&tag);
             Older::Rewritten(w.data)
         }
+        // BlocksAttacks.bypassedBy: a bare tag, not the pinned HolderSet (1.21.5 to 1.21.11). The whole
+        // component is read in that layout and written again in the pinned one.
+        BLOCKS_ATTACKS if quirks.blocks_attacks_bypass_is_tag => {
+            let start = r.position();
+            skip::blocks_attacks_tag(r)?;
+            Older::Rewritten(skip::blocks_attacks_bypass(r.since(start), true)?)
+        }
         // ByteBufCodecs.registry(ITEM).apply(list(4)): back, left, right and front, a brick for none;
         // the pinned layout has four optional stack templates of one item and no components. The value
         // is kept as these bytes and sent on as they are, so its items take their pinned ids here.
