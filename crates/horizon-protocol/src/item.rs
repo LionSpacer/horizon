@@ -1223,7 +1223,14 @@ fn write_slot(v: Option<&Stack>, w: &mut Writer) {
 /// items (a pot's sides, a container's slots, a use remainder) are read again and written with that
 /// version's item ids, and a pot's sides as 26.2's item ids when it reads them so
 /// ([`ids::Quirks::pot_decorations_are_items`]). Written as they are when nothing is renumbered.
-fn write_value(kind: i32, c: &Component, w: &mut Writer) {
+/// Whether a client through 1.21.4 reads a show-in-tooltip Boolean after this component's value (a stack writes it
+/// itself). A trade cost's components are written bare, so they add it (true: shown) themselves.
+pub(crate) fn has_tooltip_flag(kind: i32) -> bool {
+    matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.components_before_1_21_5)
+        && v1_21_4::TOOLTIP_FLAGS.contains(&kind)
+}
+
+pub(crate) fn write_value(kind: i32, c: &Component, w: &mut Writer) {
     use component::*;
     let quirks = ids::quirks_written();
     let renumbered = matches!(ids::active(), Some((_, ids::Way::Down)));
@@ -1247,6 +1254,14 @@ fn write_value(kind: i32, c: &Component, w: &mut Writer) {
     };
     if renumbered && either && quirks.either_holders_and_tag_resistance {
         w.bool(true);
+    }
+    // Before 1.21.2 a potion has no custom name, which the generic writer below adds (see v1_21_1::write_potion).
+    if kind == POTION_CONTENTS && v1_21_1::writing() {
+        let mut potion = Writer::new();
+        if v1_21_1::write_potion(c, &mut potion).is_ok() {
+            w.bytes(&potion.data);
+            return;
+        }
     }
     if !renumbered || !held {
         return c.write(kind, w);
