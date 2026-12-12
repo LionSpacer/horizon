@@ -2480,7 +2480,21 @@ mod tests {
         let container_id = ids::component(component::CONTAINER) as u8;
         assert_eq!(
             w.data,
-            [1, 0x82, 0x07, 1, 0, container_id, 2, 0, 32, 0x82, 0x07, 0, 0]
+            [
+                1,
+                0x82,
+                0x07,
+                1,
+                0,
+                container_id,
+                2,
+                0,
+                32,
+                0x82,
+                0x07,
+                0,
+                0
+            ]
         );
     }
 }
