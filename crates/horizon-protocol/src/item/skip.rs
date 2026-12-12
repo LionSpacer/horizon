@@ -7,7 +7,7 @@
 use super::{Component, Nested, Template};
 use crate::{
     Error, Result,
-    buf::{Codec, Reader},
+    buf::{Codec, Reader, Writer},
 };
 
 type Read = fn(&mut Reader) -> Result<()>;
