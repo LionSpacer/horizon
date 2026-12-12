@@ -137,6 +137,9 @@ pub struct Quirks {
     pub shoulder_parrots_as_nbt: bool,
     /// Before 1.21.6, attribute modifiers had no display and equippables no shearing fields.
     pub components_before_1_21_6: bool,
+    /// Before 1.21.9, a bee occupant's entity data and the entity_data and block_entity_data components are bare
+    /// compounds (CustomData), without the type VarInt that TypedEntityData puts in front of them.
+    pub bees_without_entity_type: bool,
     /// The 1.21.4 component patch has per-component tooltip flags and older nested codecs.
     pub components_before_1_21_5: bool,
     /// These releases use count-first ItemStack.STREAM_CODEC where the pinned version uses templates.
@@ -172,6 +175,7 @@ impl Quirks {
         stacks_in_components: false,
         shoulder_parrots_as_nbt: false,
         components_before_1_21_6: false,
+        bees_without_entity_type: false,
         components_before_1_21_5: false,
         count_first_templates: false,
         optional_profile_fields: false,

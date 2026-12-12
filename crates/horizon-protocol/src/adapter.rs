@@ -238,6 +238,7 @@ impl ServerVersion {
                 count_first_templates: true,
                 optional_profile_fields: true,
                 simple_spell_particles: true,
+                bees_without_entity_type: true,
                 ..BEFORE_26_1
             },
             // EntityDataSerializers in 1.21.8's registration order: compound tags (16) went away;
