@@ -802,6 +802,37 @@ impl Dragon {
     pub fn alive(&self) -> bool {
         self.health > 0.0
     }
+    /// `LivingEntity.getMaxHealth`: the live `minecraft:max_health` value
+    /// (the type's 200 unless a saved entry or a modifier moved it), not the
+    /// base constant.
+    pub(super) fn max_health(
+        &self,
+        catalog: &std::sync::Arc<horizon_world::attributes::entity::Catalog>,
+    ) -> f32 {
+        const NAME: &str = "minecraft:max_health";
+        // The type's supplier base, as a computed read of an unbuilt map
+        // would give it: a mod's `modify_entity_attributes` addition moved
+        // it in the catalog, so the fast path below must not bypass it with
+        // the constant (only a missing row or attribute falls back to it).
+        let supplier = catalog
+            .id(NAME)
+            .and_then(|id| catalog.default_base("minecraft:ender_dragon", id))
+            .map_or(MAX_HEALTH as f64, |base| {
+                catalog.definition(NAME).map_or(base, |d| d.sanitize(base))
+            }) as f32;
+        if self.live.built().is_none() && !self.live.unbuilt_names(NAME) {
+            return supplier;
+        }
+        self.live
+            .read(
+                catalog,
+                "minecraft:ender_dragon",
+                NAME,
+                horizon_world::attribute_map::ValueKind::Computed,
+                Vec::new,
+            )
+            .map_or(supplier, |v| v as f32)
+    }
     /// `EnderDragon.isFlapping`: a wing beat between `oFlapTime` and `flapTime`
     /// (`Mth.cos(t * 6.2831855F)` crossing -0.3 upwards).
     fn flapping(&self) -> bool {
@@ -3685,11 +3716,9 @@ impl Game<'_> {
         if !near {
             return None;
         }
-        Some(
-            self.dragon
-                .as_ref()
-                .map_or(1.0, |d| (d.health / MAX_HEALTH).clamp(0.0, 1.0)),
-        )
+        Some(self.dragon.as_ref().map_or(1.0, |d| {
+            (d.health / d.max_health(&self.motion.attributes)).clamp(0.0, 1.0)
+        }))
     }
     /// `BossHealthOverlay.shouldPlayMusic`.
     pub(super) fn boss_music(&self) -> bool {
@@ -4177,11 +4206,12 @@ impl Dragon {
         let (position, velocity, yaw) = horizon_client::entity_nbt::boat_from_nbt(tag)?;
         let mut d = Self::new(position, yaw, seed);
         d.velocity = velocity;
+        d.live.load(tag.get("attributes"), |_| true);
         // Vanilla getFloatOr/getIntOr accept any numeric tag type.
-        // LivingEntity.readAdditionalSaveData reads it through setHealth, which
-        // clamps it to the max health.
-        d.health =
-            nbt_value::float(tag.get("Health")).map_or(d.health, |h| (h as f32).min(MAX_HEALTH));
+        // LivingEntity.readAdditionalSaveData reads Health through setHealth,
+        // which clamps it to the live max health: the load in `persist` does
+        // that clamp once the catalog is at hand.
+        d.health = nbt_value::float(tag.get("Health")).map_or(d.health, |h| h as f32);
         d.sitting_damage =
             nbt_value::float(tag.get("sitting_damage_received")).unwrap_or(0.0) as f32;
         if let Some(p) = nbt_value::number(tag.get("DragonPhase")) {
@@ -4194,7 +4224,6 @@ impl Dragon {
         if let Some(equipment) = tag.get("equipment") {
             d.equipment = horizon_items::equipment::Equipment::read(equipment);
         }
-        d.live.load(tag.get("attributes"), |_| true);
         d.no_ai = matches!(tag.get("NoAI"), Some(Tag::Byte(b)) if *b != 0);
         Some(d)
     }
