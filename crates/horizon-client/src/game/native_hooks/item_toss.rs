@@ -282,18 +282,26 @@ mod item_toss_return_tests {
                     )
                     .unwrap(),
                 );
-                let before = game.dropped.len();
+                // The refund flashes out of the player's head as a fake item (`makeFakeItem`: no pickup,
+                // delay 32767); only a real item entity counts as joining the world.
+                let real = |game: &Game<'_>| {
+                    game.dropped
+                        .iter()
+                        .filter(|d| d.pickup_delay != 32767)
+                        .count()
+                };
+                let before = real(game);
                 let stone = ItemStack::new("minecraft:stone", 1);
                 assert!(
                     game.throw_from_eyes(stone, [0.5, 65.0, 0.5], false, true)
                         .is_none()
                 );
-                assert_eq!(game.dropped.len(), before, "no item joins the world");
+                assert_eq!(real(game), before, "no item joins the world");
                 // A whole held stack comes back whole, not as the one-item copy of a flash.
                 let slot = game.selected;
                 game.inventory[slot] = Some(ItemStack::new("minecraft:stone", 5));
                 assert!(!game.drop_held(true));
-                assert_eq!(game.dropped.len(), before, "still no item in the world");
+                assert_eq!(real(game), before, "still no item in the world");
                 let stone_back: i64 = game
                     .inventory
                     .iter()

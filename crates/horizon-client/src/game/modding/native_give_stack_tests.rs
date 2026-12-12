@@ -186,7 +186,8 @@ fn item_to_snbt_reads_back_through_item_from_snbt() {
             .unwrap();
         let stack = ItemStack::new(stone, 64).unwrap();
         let snbt = host.item_to_snbt(&stack).expect("stone writes");
-        assert_eq!(snbt, r#"{id:"minecraft:stone",count:64}"#);
+        // A compound's keys come out in the tag's own order: check the entries, not their order.
+        assert!(snbt.contains(r#"id:"minecraft:stone""#) && snbt.contains("count:64"));
         assert_eq!(host.item_from_snbt(&snbt), Some(stack));
         let air = host
             .item_key(&Identifier::parse("minecraft:air").unwrap())
