@@ -24,6 +24,17 @@ layer particle sprites and resource-pack and stack-component overrides. It retur
 Setup, Reloading and World, on native and wasm. Resolve again after resource reloads.
 It allocates a sprite list only when called; it adds no per-tick work.
 
+`client_particle_added` is asked where vanilla's `ParticleEngine.createParticle`
+runs, for every particle the game creates on this client: the event carries the
+particle's `options`, `position` and `velocity`, and setting `cancelled` keeps
+the particle from being created, as a particle limiter or a
+no-explosion-particles mod does. It is asked after the distance and
+Particles-setting thinning, with the client's `LoopContext`, so answer fast. A
+mod's own `add_particle` is asked too, so spawning from inside the hook asks
+again; particles a mod pushes directly and the vibration signal do not pass
+through it. Recolouring or resizing a particle is not in this cut. Delivery to
+wasm mods is not yet exercised; native mods are the proven path.
+
 ## Client fireworks
 
 `ClientHost::create_fireworks` draws a firework's explosions from a `FireworksRequest`: the
