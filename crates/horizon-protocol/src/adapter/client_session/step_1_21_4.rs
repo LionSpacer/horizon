@@ -148,6 +148,31 @@ pub(super) fn entity_data(kind: Option<i32>, data: &mut play::SetEntityData) {
     }
 }
 
+/// A minecart's display in the indexes of 1.20.2 to 1.21.4, after [`entity_data`]. Those releases have the vehicle's
+/// shaking before the display (hurt and its direction, ints, and the damage, a float, at 8 to 10), so 1.21.4's block (8),
+/// offset (9) and custom flag (10) move to 11, 12 and 13: at 10 the client expects a float, and a boolean there kicks it.
+/// The block is renumbered into the client's states. Other kinds are left alone.
+pub(super) fn minecart_display_up_to_1_21_4(
+    ids: &Ids,
+    kind: Option<i32>,
+    data: &mut play::SetEntityData,
+) {
+    if !kind.is_some_and(|kind| translate::client_layout_v1_21_4::MINECARTS.contains(&kind)) {
+        return;
+    }
+    for (index, _, value) in &mut data.values {
+        match (*index, value) {
+            (8, crate::entity_data::Value::Int(state)) => {
+                *state = super::state_down(ids, *state);
+                *index = 11;
+            }
+            (9, _) => *index = 12,
+            (10, _) => *index = 13,
+            _ => {}
+        }
+    }
+}
+
 /// A paletted container as 1.21.5 sends it, back to 1.21.4's: its data array's length (a VarInt) comes before
 /// the longs, computed from the bits per entry (`storage_len`, with a block palette stored in at least 4 bits).
 fn paletted_down(r: &mut Reader, w: &mut Writer, blocks: bool) -> Result<()> {
@@ -1002,6 +1027,33 @@ mod tests {
         let (newer, back) = up_then_down(translate::client_layout_v1_21_4::MINECARTS[1], older);
         assert_eq!(newer, vec![(12, serializer::INT, Value::Int(2))]);
         assert_eq!(back, vec![(9, serializer::INT, Value::Int(2))]);
+    }
+
+    #[test]
+    fn a_1_20_2_minecart_s_display_is_at_11_to_13() {
+        let ids = ServerVersion::V1_20_2.ids().unwrap();
+        let mut d = play::SetEntityData {
+            id: 1,
+            values: vec![
+                (8, serializer::INT, Value::Int(1)),
+                (9, serializer::INT, Value::Int(2)),
+                (10, serializer::BOOLEAN, Value::Bool(true)),
+            ],
+        };
+        minecart_display_up_to_1_21_4(
+            ids,
+            Some(translate::client_layout_v1_21_4::MINECARTS[0]),
+            &mut d,
+        );
+        // Stone is state 1 in every release. 1.20.2 reads int, int, boolean at 11, 12, 13 (its shaking is at 8 to 10).
+        assert_eq!(
+            d.values,
+            vec![
+                (11, serializer::INT, Value::Int(1)),
+                (12, serializer::INT, Value::Int(2)),
+                (13, serializer::BOOLEAN, Value::Bool(true)),
+            ]
+        );
     }
 
     #[test]

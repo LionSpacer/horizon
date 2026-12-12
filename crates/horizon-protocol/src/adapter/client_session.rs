@@ -851,6 +851,11 @@ impl ClientSession {
                 if self.version.at_most(ServerVersion::V1_21_4) {
                     step_1_21_4::entity_data(kind, d);
                 }
+                if self.version.at_most(ServerVersion::V1_21_4)
+                    && let Some(ids) = self.version.ids()
+                {
+                    step_1_21_4::minecart_display_up_to_1_21_4(ids, kind, d);
+                }
                 if self.version.at_most(ServerVersion::V1_21_3) {
                     step_1_21_3::entity_data(kind, d);
                 }
