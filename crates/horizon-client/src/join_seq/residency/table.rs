@@ -64,7 +64,8 @@ pub struct EntityTable {
     /// Every row's `(join, id)` in join order: what was admitted after a given join, without a walk of the lists.
     by_join: BTreeSet<(JoinSeq, NonZeroU32)>,
     /// The ids whose row was retired since the log was last taken (`take_removed`), per dimension: what may
-    /// have left that level. A level that has no log yet has not looked at everything, so it has nothing to trust.
+    /// have left that level. A level has a log from its `clear_removed` on: before it has looked at everything
+    /// it has nothing to trust, and a level that never asks keeps no log.
     removed: FxHashMap<DimensionKey, RemovedLog>,
 }
 /// One dimension's removal log.
@@ -87,15 +88,14 @@ macro_rules! forget_row {
             $table.uuids.retire(id, row);
             $table.rows.remove(&id);
             $table.by_join.remove(&(row.location.join, id));
-            let log = $table
-                .removed
-                .entry(row.location.owner.dimension)
-                .or_default();
-            if log.ids.len() >= REMOVED_LOG_CAP {
-                log.ids.clear();
-                log.overflow = true;
-            } else {
-                log.ids.push(id.get());
+            // Only a dimension that cleared its log (and so looks at it) keeps one.
+            if let Some(log) = $table.removed.get_mut(&row.location.owner.dimension) {
+                if log.ids.len() >= REMOVED_LOG_CAP {
+                    log.ids.clear();
+                    log.overflow = true;
+                } else {
+                    log.ids.push(id.get());
+                }
             }
         }
     }};
