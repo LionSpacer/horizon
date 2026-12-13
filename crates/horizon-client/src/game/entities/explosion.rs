@@ -111,8 +111,12 @@ impl RayWorld for ColliderRays<'_, '_> {
                 return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
             }
         }
-        // Air has no collision shape in any context: the registry lookup and the shape copy are spared.
-        if self.clip_data.is_none() && state == self.scene.world.air {
+        // Ordinary air has no collision shape in any context: the registry lookup and the shape copy are
+        // spared. A mod's contextual shape for air (`collision_context_shapes`) still goes to the registry.
+        if self.clip_data.is_none()
+            && state == self.scene.world.air
+            && !self.scene.binding.has_context_rule(state)
+        {
             return Ok(VoxelShape::empty());
         }
         let binding = self.scene.binding;
