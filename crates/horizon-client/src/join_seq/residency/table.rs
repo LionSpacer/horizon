@@ -63,10 +63,16 @@ pub struct EntityTable {
     lifted: FxHashMap<Owner, usize>,
     /// Every row's `(join, id)` in join order: what was admitted after a given join, without a walk of the lists.
     by_join: BTreeSet<(JoinSeq, NonZeroU32)>,
-    /// The ids whose row was retired since the log was last taken (`take_removed`): what may have left the level.
-    removed: Vec<u32>,
+    /// The ids whose row was retired since the log was last taken (`take_removed`), per dimension: what may
+    /// have left that level. A level that has no log yet has not looked at everything, so it has nothing to trust.
+    removed: FxHashMap<DimensionKey, RemovedLog>,
+}
+/// One dimension's removal log.
+#[derive(Default)]
+struct RemovedLog {
+    ids: Vec<u32>,
     /// The log outgrew its cap and was dropped: the next taker must look at everything.
-    removed_overflow: bool,
+    overflow: bool,
 }
 /// The most ids the removal log keeps before it is dropped for a full look.
 const REMOVED_LOG_CAP: usize = 1 << 20;
@@ -81,11 +87,15 @@ macro_rules! forget_row {
             $table.uuids.retire(id, row);
             $table.rows.remove(&id);
             $table.by_join.remove(&(row.location.join, id));
-            if $table.removed.len() >= REMOVED_LOG_CAP {
-                $table.removed.clear();
-                $table.removed_overflow = true;
+            let log = $table
+                .removed
+                .entry(row.location.owner.dimension)
+                .or_default();
+            if log.ids.len() >= REMOVED_LOG_CAP {
+                log.ids.clear();
+                log.overflow = true;
             } else {
-                $table.removed.push(id.get());
+                log.ids.push(id.get());
             }
         }
     }};
@@ -102,8 +112,7 @@ impl EntityTable {
             extracted: FxHashMap::default(),
             lifted: FxHashMap::default(),
             by_join: BTreeSet::new(),
-            removed: Vec::new(),
-            removed_overflow: false,
+            removed: FxHashMap::default(),
         }
     }
     /// Check the current owner and id once, returning its already located value.
@@ -329,28 +338,28 @@ impl EntityTable {
         self.rows.clear();
         self.by_join.clear();
         self.removed.clear();
-        self.removed_overflow = true;
         self.extracted.clear();
         self.lifted.clear();
     }
-    /// HORIZONBOT-SEAM: join-index. The ids whose row was retired since the last call, in the order it happened, with
-    /// repeats; `None` when the log was dropped (cap, or the table was reset) and the caller must look at everything.
-    /// A retired row is the only way an id the table held leaves a level through a list's own operations.
-    pub fn take_removed(&mut self) -> Option<Vec<u32>> {
+    /// The ids whose row was retired in `dimension` since the last call, in the order it happened, with repeats;
+    /// `None` when the log was dropped (cap, or the table was reset) or this dimension has not cleared it yet
+    /// (`clear_removed`), and the caller must look at everything. A retired row is the only way an id the table
+    /// held leaves a level through a list's own operations. Another dimension's log is not touched.
+    pub fn take_removed(&mut self, dimension: DimensionKey) -> Option<Vec<u32>> {
         self.drain();
-        if std::mem::take(&mut self.removed_overflow) {
-            self.removed.clear();
+        let log = self.removed.get_mut(&dimension)?;
+        if std::mem::take(&mut log.overflow) {
+            log.ids.clear();
             return None;
         }
-        Some(std::mem::take(&mut self.removed))
+        Some(std::mem::take(&mut log.ids))
     }
-    /// Drops the removal log: a caller that looked at everything has seen what it holds.
-    pub fn clear_removed(&mut self) {
+    /// Drops `dimension`'s removal log: a caller that looked at everything in it has seen what it holds.
+    pub fn clear_removed(&mut self, dimension: DimensionKey) {
         self.drain();
-        self.removed.clear();
-        self.removed_overflow = false;
+        *self.removed.entry(dimension).or_default() = RemovedLog::default();
     }
-    /// HORIZONBOT-SEAM: join-index. The first row, in join order, whose join is above `after` (and at most `through`)
+    /// The first row, in join order, whose join is above `after` (and at most `through`)
     /// that `accept` takes: the rows are `(id, location)` and `accept` only reads the lists, never this table.
     pub fn first_joined_after<T>(
         &mut self,

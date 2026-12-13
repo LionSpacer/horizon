@@ -577,12 +577,17 @@ impl Game<'_> {
         if self.persist.leaves_full_at != Some(self.world.game_time) {
             return false;
         }
-        let Some(mut ids) = self.resident_entities.table.get_mut().take_removed() else {
+        let dimension = self.dim.key();
+        let Some(mut ids) = self
+            .resident_entities
+            .table
+            .get_mut()
+            .take_removed(dimension)
+        else {
             return false;
         };
         ids.sort_unstable();
         ids.dedup();
-        let dimension = self.dim.key();
         let mut gone = Vec::new();
         for id in ids {
             if self
@@ -666,7 +671,11 @@ impl Game<'_> {
         // A full look: what the removal log holds is seen by it, and a blast's quick check may trust the log for
         // the rest of this tick.
         self.persist.leaves_full_at = Some(self.world.game_time);
-        self.resident_entities.table.get_mut().clear_removed();
+        let dimension = self.dim.key();
+        self.resident_entities
+            .table
+            .get_mut()
+            .clear_removed(dimension);
         for l in &mut self.persist.live {
             l.2 = false;
         }
