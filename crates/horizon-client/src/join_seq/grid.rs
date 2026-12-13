@@ -119,9 +119,10 @@ impl JoinGrid {
             cell_of(lo.map(|v| v - reach)),
             cell_of(hi.map(|v| v + reach)),
         );
-        let cells: i64 = (0..3)
-            .map(|k| i64::from(to[k]) - i64::from(from[k]) + 1)
-            .product();
+        // A huge finite box can overflow the product: that is a box too big for the grid as well.
+        let cells = (0..3).try_fold(1_i64, |cells, k| {
+            cells.checked_mul(i64::from(to[k]) - i64::from(from[k]) + 1)
+        })?;
         if !(1..=MAX_QUERY_CELLS).contains(&cells) {
             return None;
         }
@@ -196,10 +197,21 @@ mod tests {
         // A removal needs no note: the removed join is dropped when a query meets it.
         items.remove(2);
         assert_eq!(query(&mut grid, &items), Some(vec![]));
-        // A box that touches too many cells is the caller's walk.
+        // A box that touches too many cells is the caller's walk, also when the cell count overflows.
         let locate = |join| items.iter().position(|p| p.join == join);
         assert_eq!(
             grid.indices(&items, locate, [-1.0e6; 3], [1.0e6; 3], 0.5),
+            None
+        );
+        let locate = |join| items.iter().position(|p| p.join == join);
+        assert_eq!(
+            grid.indices(
+                &items,
+                locate,
+                [-2.0, -17_180_393_464.0, -34_358_689_800.0],
+                [2.0, 17_180_393_480.0, 34_358_689_800.0],
+                0.5
+            ),
             None
         );
     }
