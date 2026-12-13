@@ -565,6 +565,12 @@ impl Component {
                     // The sound events are renumbered first (v1_21_5::consumable), the 26.3 layout still has the flag.
                     v1_21_5::consumable(bytes)
                         .and_then(|renumbered| skip::consumable_before_26_3(&renumbered).ok())
+                } else if kind == component::DEATH_PROTECTION
+                    && matches!(ids::active(), Some((_, ids::Way::Down)))
+                {
+                    // The same effect list as a consumable's, the same two steps.
+                    v1_21_5::death_protection(bytes)
+                        .and_then(|renumbered| skip::death_protection_before_26_3(&renumbered).ok())
                 } else {
                     v1_21_5::write(kind, bytes)
                 };
@@ -2611,6 +2617,26 @@ mod tests {
             Component::Raw(renamed.to_vec()).write(component::CONSUMABLE, &mut w);
         }
         assert_eq!(w.data, older_renamed);
+    }
+    /// A death protection carries the same effect list: written for an older client it loses the teleport flag and
+    /// has its sounds renumbered, and read from an older client the flag comes back.
+    #[test]
+    fn a_death_protection_converts_its_effects_like_a_consumable() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        // Two effects: teleport_randomly 16.0 with the flag, then play_sound holder 76 (pinned sound 75).
+        let pinned: [u8; 9] = [2, 3, 0x41, 0x80, 0, 0, 1, 4, 76];
+        let older: [u8; 8] = [2, 3, 0x41, 0x80, 0, 0, 4, 75];
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            Component::Raw(pinned.to_vec()).write(component::DEATH_PROTECTION, &mut w);
+        }
+        assert_eq!(w.data, older);
+        let _up = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Up);
+        let mut r = Reader::new(&older);
+        let read = Component::read(component::DEATH_PROTECTION, &mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert!(matches!(read, Component::Raw(b) if b == pinned));
     }
     /// An older client writes teleport_randomly without the flag: reading its slot adds the flag (true).
     #[test]

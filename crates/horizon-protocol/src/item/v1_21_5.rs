@@ -10,6 +10,11 @@ pub(super) fn read(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
         let layout = skip::consumable_from_before_26_3(r)?;
         return Ok(Some(consumable(&layout).unwrap_or(layout)));
     }
+    if kind == component::DEATH_PROTECTION && matches!(ids::active(), Some((_, ids::Way::Up))) {
+        // The same effects as a consumable's: no teleport_randomly flag before 26.3.
+        let layout = skip::death_protection_from_before_26_3(r)?;
+        return Ok(Some(death_protection(&layout).unwrap_or(layout)));
+    }
     if ids::quirks().components_before_1_21_6 {
         rewrite(kind, r, true)
     } else {
@@ -170,22 +175,38 @@ pub(super) fn consumable(bytes: &[u8]) -> Option<Vec<u8>> {
     w.varint(r.varint().ok()?);
     sound_holder(&mut r, &mut w).ok()?;
     w.bool(r.bool().ok()?);
+    consume_effects(&mut r, &mut w)?;
+    (r.remaining() == 0).then_some(w.data)
+}
+
+/// A death protection (a list of consume effects) with the sounds of its play_sound effects renumbered, as
+/// `consumable` does for a consumable's.
+pub(super) fn death_protection(bytes: &[u8]) -> Option<Vec<u8>> {
+    ids::active()?;
+    let mut r = Reader::new(bytes);
+    let mut w = Writer::new();
+    consume_effects(&mut r, &mut w)?;
+    (r.remaining() == 0).then_some(w.data)
+}
+
+/// A counted list of consume effects, each copied except for the sound of a play_sound (type 4), which is renumbered.
+fn consume_effects(r: &mut Reader, w: &mut Writer) -> Option<()> {
     let effects = r.count(65536).ok()?;
     w.varint(i32::try_from(effects).ok()?);
     for _ in 0..effects {
         let start = r.position();
-        skip::consume_effect(&mut r).ok()?;
+        skip::consume_effect(r).ok()?;
         let effect = r.since(start);
         let mut fields = Reader::new(effect);
         // play_sound (type 4) holds a sound; the other types are copied as they are.
         if fields.varint().ok()? == 4 {
             w.varint(4);
-            sound_holder(&mut fields, &mut w).ok()?;
+            sound_holder(&mut fields, w).ok()?;
         } else {
             w.bytes(effect);
         }
     }
-    (r.remaining() == 0).then_some(w.data)
+    Some(())
 }
 
 /// A SoundEvent holder: a registry id plus one (renumbered), or 0 and the sound itself (copied).

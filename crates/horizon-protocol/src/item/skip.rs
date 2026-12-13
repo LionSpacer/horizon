@@ -344,19 +344,9 @@ pub(super) fn consume_effect(r: &mut Reader) -> Result<()> {
         other => Err(Error::new(format!("unknown consume effect type {other}"))),
     }
 }
-/// A Consumable as a client before 26.3 writes it (a creative slot, a click), read into the 26.3 layout: the same
-/// fields, but a teleport_randomly effect gets the directional_particles flag (true, the default) that 26.3 added.
-/// Reads exactly one consumable from `r`.
-pub(super) fn consumable_from_before_26_3(r: &mut Reader) -> Result<Vec<u8>> {
-    let mut out = Writer::new();
-    // consumeSeconds, animation, sound, hasConsumeParticles, then the count of effects.
-    let head = r.position();
-    f32(r)?;
-    varint(r)?;
-    sound(r)?;
-    boolean(r)?;
-    let n = r.count(r.remaining())?;
-    out.bytes(r.since(head));
+/// `n` consume effects as a client before 26.3 writes them, read from `r` into `out` in the 26.3 layout: a
+/// teleport_randomly effect gets the directional_particles flag (true, the default) that 26.3 added.
+fn effects_from_before_26_3(r: &mut Reader, n: usize, out: &mut Writer) -> Result<()> {
     for _ in 0..n {
         let start = r.position();
         let kind = r.varint()?;
@@ -381,7 +371,51 @@ pub(super) fn consumable_from_before_26_3(r: &mut Reader) -> Result<Vec<u8>> {
             out.bool(true);
         }
     }
+    Ok(())
+}
+/// A Consumable as a client before 26.3 writes it (a creative slot, a click), read into the 26.3 layout: the same
+/// fields, but a teleport_randomly effect gets the directional_particles flag (true, the default) that 26.3 added.
+/// Reads exactly one consumable from `r`.
+pub(super) fn consumable_from_before_26_3(r: &mut Reader) -> Result<Vec<u8>> {
+    let mut out = Writer::new();
+    // consumeSeconds, animation, sound, hasConsumeParticles, then the count of effects.
+    let head = r.position();
+    f32(r)?;
+    varint(r)?;
+    sound(r)?;
+    boolean(r)?;
+    let n = r.count(r.remaining())?;
+    out.bytes(r.since(head));
+    effects_from_before_26_3(r, n, &mut out)?;
     Ok(out.data)
+}
+/// A DeathProtection as a client before 26.3 writes it: its death effects are the consume effects of a consumable,
+/// so a teleport_randomly effect gets the flag here too. Reads exactly one from `r`.
+pub(super) fn death_protection_from_before_26_3(r: &mut Reader) -> Result<Vec<u8>> {
+    let mut out = Writer::new();
+    let head = r.position();
+    let n = r.count(r.remaining())?;
+    out.bytes(r.since(head));
+    effects_from_before_26_3(r, n, &mut out)?;
+    Ok(out.data)
+}
+/// `n` consume effects in the 26.3 layout from `r`, as a client before 26.3 reads them, into `out`: a
+/// teleport_randomly effect has no directional_particles flag, the last byte of that effect, and mob effect ids are
+/// the older client's. Everything else is copied.
+fn effects_before_26_3(r: &mut Reader, n: usize, out: &mut Writer) -> Result<()> {
+    for _ in 0..n {
+        let start = r.position();
+        consume_effect(r)?;
+        let effect = r.since(start);
+        // TeleportRandomlyConsumeEffect: the type, the diameter, then the flag.
+        if Reader::new(effect).varint()? == 3 {
+            out.bytes(&effect[..effect.len() - 1]);
+        } else {
+            let kept = super::down_consume_effect(effect);
+            out.bytes(kept.as_deref().unwrap_or(effect));
+        }
+    }
+    Ok(())
 }
 /// A Consumable (26.3 layout) as a client before 26.3 reads it: the same fields, but a teleport_randomly
 /// effect has no directional_particles flag, the last byte of that effect. Everything else is copied.
@@ -396,18 +430,19 @@ pub(super) fn consumable_before_26_3(bytes: &[u8]) -> Result<Vec<u8>> {
     boolean(&mut r)?;
     let n = r.count(r.remaining())?;
     out.bytes(r.since(head));
-    for _ in 0..n {
-        let start = r.position();
-        consume_effect(&mut r)?;
-        let effect = r.since(start);
-        // TeleportRandomlyConsumeEffect: the type, the diameter, then the flag.
-        if Reader::new(effect).varint()? == 3 {
-            out.bytes(&effect[..effect.len() - 1]);
-        } else {
-            let kept = super::down_consume_effect(effect);
-            out.bytes(kept.as_deref().unwrap_or(effect));
-        }
-    }
+    effects_before_26_3(&mut r, n, &mut out)?;
+    out.bytes(r.rest());
+    Ok(out.data)
+}
+/// A DeathProtection (26.3 layout, a list of consume effects) as a client before 26.3 reads it: the same
+/// transforms as a consumable's effects.
+pub(super) fn death_protection_before_26_3(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(bytes);
+    let mut out = Writer::new();
+    let head = r.position();
+    let n = r.count(r.remaining())?;
+    out.bytes(r.since(head));
+    effects_before_26_3(&mut r, n, &mut out)?;
     out.bytes(r.rest());
     Ok(out.data)
 }
