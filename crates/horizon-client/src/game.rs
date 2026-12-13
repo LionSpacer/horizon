@@ -1333,6 +1333,8 @@ struct Game<'a> {
     guardian_sounds: HashSet<u32>,
     /// Remote guardian eye targets reused between ticks.
     guardian_look_scratch: Vec<(usize, [f64; 3])>,
+    /// Spatial cell index for dropped-item merging, reused between ticks.
+    item_cells_scratch: horizon_client::entities::ItemCells,
     dropped: horizon_client::join_seq::JoinList<ItemEntity>,
     next_entity: u32,
     /// The last entity id when this level's entity pass began: an item with a
@@ -1627,6 +1629,10 @@ struct Game<'a> {
     /// `GameRenderer.spectatedEntityEffectActive`: on when an effect is set, off when it is
     /// cleared, flipped by `key.toggleSpectatorShaderEffects` (F4).
     spectated_effect_active: bool,
+    /// `Minecraft.cameraEntity` keeps the entity it was given after the level
+    /// drops it: the last spectated camera resolved, by id, served while no
+    /// list holds that id any more (`spectated_camera_snapshot`).
+    spectated_camera_last: std::cell::Cell<Option<(u32, horizon_client::camera::CameraEntity)>>,
     /// `LocalPlayer.experienceDisplayStartTick`: (last progress, seen a change, tick).
     experience_display: (f32, bool, u64),
     boats: horizon_client::join_seq::JoinList<boats::Boat, false>,
@@ -1786,6 +1792,14 @@ struct Game<'a> {
     visual_offset: i64,
     /// `render-capture DIR`: replied once the renderer wrote the scene.
     pending_render_capture: Option<std::sync::mpsc::Sender<String>>,
+    /// A remote `signedit` whose `OpenSignEditor` has not arrived yet: the
+    /// sign position, the control reply to send when it opens, and when the
+    /// click was sent (the reply times out rather than hanging).
+    pending_sign_edit: Option<(
+        [i32; 3],
+        std::sync::mpsc::Sender<String>,
+        std::time::Instant,
+    )>,
     pending_bench: Option<control::PendingBench>,
     /// Recent frame times for the performance overlay.
     frame_graph: horizon_client::perf_overlay::FrameGraph,
@@ -1820,6 +1834,10 @@ struct Game<'a> {
     native_net: native_net::NativeNet,
     /// The mod whose own screen is open (`Screen::Mod`).
     native_mod_screen: Option<String>,
+    /// The menu that screen was over when the server closed it, detached
+    /// for its reads and title until the screen is removed
+    /// (`remote::DetachedMenu`).
+    mod_screen_detached_menu: Option<remote::DetachedMenu>,
     /// The pointer grab a mod asked for on its own screen, and the motion since.
     native_screen_pointer: native_hooks::ModScreenPointer,
     /// Meshed sections waiting for an upload budget (Horizon settings).
@@ -2091,6 +2109,12 @@ struct Game<'a> {
     /// Their entity id, which the hub (often taken out of `lan` while they
     /// act) would otherwise have to be asked for.
     lan_acting_entity: Option<u32>,
+    /// The host player's (UUID, entity id) while `lan_guest_views` swaps the
+    /// host body out for a guest's view: the host is then in neither the
+    /// guest list nor the body in place, so a hurt record naming the host
+    /// by entity id resolves through this (`hurt_mob_who`). Set only
+    /// around one guest view, restored after.
+    guest_view_host: Option<([i32; 4], u32)>,
     /// Whether the player currently swapped into the game is connectionless.
     lan_acting_fake: bool,
     /// The acting guest has a delayed destroy standing: `ServerPlayerGameMode.tick` runs that
@@ -2415,11 +2439,22 @@ fn rolled_camera(rotation: glam::Quat, roll: f32) -> glam::Quat {
     }
 }
 impl Game<'_> {
-    /// `Level.canHaveWeather`, from the level's dimension type (sky light, no
-    /// ceiling) and the End, which vanilla names by id. Every rain, thunder
-    /// and lightning rule asks this, never the dimension's id.
+    /// The level in place, by the identifier it is actually named: a remote
+    /// client's level as its server named it, else this game's dimension
+    /// (`Dim::id` already names a custom dimension). `MobWorld.level` asks
+    /// this, so a `GlobalPos` a mob records here keeps a custom level
+    /// distinct from the overworld instead of aliasing it.
     fn level_key(&self) -> horizon_core::LevelKey {
-        horizon_core::LevelKey::builtin_or_overworld(self.dim.id())
+        let level = self
+            .remote
+            .as_ref()
+            .map(|r| r.level.as_str())
+            .filter(|level| !level.is_empty())
+            .unwrap_or_else(|| self.dim.id());
+        horizon_core::LevelKey::parse(level)
+            .ok()
+            .filter(|key| !key.path().is_empty())
+            .unwrap_or(horizon_core::LevelKey::OVERWORLD)
     }
     /// The level's dimension type: a mod's or a data pack's own when it has one, else the
     /// built-in level's.
@@ -4916,7 +4951,6 @@ impl Game<'_> {
         cancel
     }
     fn tick(&mut self) -> Result<()> {
-        self.expire_client_cracks();
         if self.agent.hold_server {
             return Ok(());
         }
@@ -4954,6 +4988,11 @@ impl Game<'_> {
         );
         self.update_chunk_tickets();
         self.score_destroyed_entities();
+        // Prime sculk trackers before any entity moves this tick (see
+        // `sculk_prime_if_listening`): a listener that arrived between
+        // ticks baselines start-of-tick state, so this tick's movement
+        // events are posted, not folded into the baseline.
+        self.sculk_prime_if_listening();
         horizon_client::spans::time("tick_effects", || self.tick_effects(running));
         // Player.tick's ItemCooldowns.tick for the window's player (a
         // server's players count theirs down in `tick_guests`).
@@ -4988,13 +5027,23 @@ impl Game<'_> {
             span("save_chunks_eagerly", || self.save_chunks_eagerly());
         }
         self.begin_ordered_ticks();
+        // Set beside the early stands below, read again after the mobs.
+        let mut late_stands = std::collections::HashSet::new();
         if running {
             horizon_client::spans::time("tick_paintings", || self.tick_paintings());
             horizon_client::spans::time("tick_item_frames", || self.tick_item_frames());
             self.tick_explicit_knots();
             self.tick_summoned_eyes();
             self.ordered_before(ordered_tick::Batch::ArmorStands)?;
-            horizon_client::spans::time("tick_armor_stands", || self.tick_armor_stands())?;
+            // Stands an earlier-joined shulker can reach wait for the mobs
+            // below, so its lid push lands before they travel, as in
+            // vanilla's join-order tick (`ServerLevel.tick`'s
+            // `entityTickList.forEach`); the rest tick here, ahead of a
+            // later shulker's push.
+            late_stands = self.late_armor_stand_joins();
+            horizon_client::spans::time("tick_armor_stands", || {
+                self.tick_armor_stands_if(|a| !late_stands.contains(&a.join))
+            })?;
             horizon_client::spans::time("tick_cushions", || self.tick_cushions());
             // ServerLevel.tick: the arrivals of this server tick are in the level
             // (`addDuringTeleport`), and each vehicle handles its portal as its
@@ -5006,9 +5055,6 @@ impl Game<'_> {
             self.ordered_before(ordered_tick::Batch::Carts)?;
             horizon_client::spans::time("tick_carts", || self.tick_carts());
             self.tick_vehicle_watch();
-            let from = self.lan_synced_from();
-            horizon_client::spans::time("tick_thunder", || self.tick_thunder());
-            self.lan_synced_since(from);
             horizon_client::spans::time("tick_lecterns", || self.tick_lecterns());
             horizon_client::spans::time("tick_maps", || self.tick_maps());
             self.tick_lodestone_compasses();
@@ -5048,6 +5094,24 @@ impl Game<'_> {
         if running {
             self.ordered_before(ordered_tick::Batch::Mobs)?;
             horizon_client::spans::time("tick_mobs", || self.tick_mobs())?;
+            // The stands an earlier shulker can reach travel now, behind its
+            // lid push (delivered with the mobs' events above); stands that
+            // joined during the tick wait for the next one, as in vanilla.
+            if !late_stands.is_empty() {
+                let born = self.ordered.born;
+                let moved = horizon_client::spans::time("tick_armor_stands_late", || {
+                    self.tick_armor_stands_if(|a| late_stands.contains(&a.join) && a.join < born)
+                })?;
+                if !moved.is_empty() {
+                    // `positionRider` for the late stands' passengers: the
+                    // mobs' seating ran before these stands travelled, so a
+                    // rider would sit where its stand stood last tick. Only
+                    // the moved stands' passengers are re-seated (their
+                    // chains included) — a second full seating pass would
+                    // re-run the boat seats, which are not idempotent.
+                    self.position_stand_riders(&moved);
+                }
+            }
             // Dead, despawned or gone into a hive.
             span("mods_leaves_flush", || self.native_leaves_flush());
             horizon_client::spans::time("recheck_golem_openers", || self.recheck_golem_openers());
@@ -6648,7 +6712,8 @@ impl Game<'_> {
     }
 
     /// `ServerLevel.destroyBlockProgress`: breaker `breaker`'s crack on `pos`
-    /// (0..=9, anything else takes it away), for every player within 64 blocks.
+    /// (0..=9, anything else takes it away), for every other player strictly
+    /// within 32 blocks (`distSqr < 1024.0`).
     pub(super) fn server_destroy_block_progress(
         &mut self,
         breaker: i32,
@@ -6657,9 +6722,16 @@ impl Game<'_> {
     ) {
         self.destroy_block_progress(breaker, pos, progress);
         if let Some(host) = self.lan.as_ref() {
+            // Vanilla leaves out the breaker itself (`player.getId() != id`).
+            let except = host
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.entity_id == breaker)
+                .map(|g| g.conn);
             host.hub.broadcast_near(
                 [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
-                64.0,
+                32.0,
                 &horizon_protocol::packets::play::Clientbound::BlockDestruction(
                     horizon_protocol::packets::play::BlockDestruction {
                         id: breaker,
@@ -6671,7 +6743,7 @@ impl Game<'_> {
                         },
                     },
                 ),
-                None,
+                except,
             );
         }
     }
@@ -6681,7 +6753,11 @@ impl Game<'_> {
     /// .getLocation() - entity.position()`, the interact packet's location).
     fn mob_hit(&self) -> Option<(usize, f64, [f64; 3])> {
         if let Some(hit) = self.tick_mob {
-            return hit;
+            // The tick's pick was cached before its clicks ran: a mob one of them discarded
+            // (a fish in a bucket, whose entry the creature pass drops only at the tick's
+            // end) is gone from the level at once, as `Entity.discard` leaves it in vanilla,
+            // so a later click this tick finds nothing, not the cached hit.
+            return hit.filter(|(i, _, _)| self.mobs.get(*i).is_some_and(|m| !m.removed));
         }
         self.mob_hit_within(self.entity_reach)
     }
@@ -6948,6 +7024,8 @@ impl Game<'_> {
         // The ride the player's file names, once the vehicle is in the world.
         self.pending_vehicle = level.root_vehicle;
         self.level = level;
+        // `WorldLoader`: the selection `configurePackRepository` made is the world data's.
+        self.record_pack_selection();
         self.check_mod_mismatch();
         self.world_adopted = true;
         // ServerRecipeBook.loadUntrusted: recipes the manager does not have are dropped.
@@ -6971,9 +7049,18 @@ impl Game<'_> {
         self.tick_chunks.clear();
         self.clear_entities();
         self.player = None;
-        self.sleeping = None;
+        // LivingEntity.readAdditionalSaveData: the sleeper comes back in
+        // its bed; `tick_sleep` wakes it if the bed is gone.
+        self.sleeping = self.level.sleeping_pos;
         self.sleep_timer = 0;
         self.player_beds.clear();
+        // The restored bed joins the beds `free_left_beds` frees on waking,
+        // as `lie_in_bed` registered it when the sleeper first lay down;
+        // without this the saved bed stays occupied (and a straw bed
+        // unbroken) after the restored sleeper gets up.
+        if let Some(head) = self.sleeping {
+            self.occupy_bed(head);
+        }
         self.spawn = None;
         self.respawn_config = self
             .level
@@ -7090,6 +7177,9 @@ impl Game<'_> {
         self.sleeping = None;
         self.sleep_timer = 0;
         self.player_beds.clear();
+        // Every write is finished and no save follows: forget the failed
+        // entity reads before the parked levels they belong to are dropped.
+        self.clear_failed_entity_reads();
         self.clear_entities();
         self.set_screen(Screen::Playing);
         self.clear_lod();
@@ -7749,6 +7839,12 @@ impl Game<'_> {
                     self.sculk_actor(),
                     None,
                 );
+                // `FlintAndSteelItem.useOn`: PLACED_BLOCK on the ServerPlayer at
+                // the fire, before the stack is hurt. A fire charge has no
+                // trigger in vanilla.
+                if item == "flint_and_steel" {
+                    self.trigger_block("minecraft:placed_block", target, stack);
+                }
                 self.award_stat("used", &stack.item, 1);
                 if item == "fire_charge" {
                     self.consume_held();
@@ -8348,6 +8444,7 @@ impl Game<'_> {
         level.game_mode = mode;
         level.previous_game_mode = self.previous_mode.map(mod_api::GameMode::id);
         level.spawn = self.spawn.map(|s| [s.x, s.y, s.z]);
+        level.sleeping_pos = self.sleeping;
         level.respawn_elsewhere = self.respawn_config.map(|c| c.saved());
         level.rotation = [self.yaw, self.pitch];
         level.xp_level = self.experience.level;
@@ -9067,8 +9164,22 @@ impl Game<'_> {
             polytone_frame = Some(frame.clone());
             environment.set_frame(frame);
         }
+        let view_day_time = self.view_day_time();
+        // A timeline track reads the clock its timeline names; the clock
+        // the viewed day time follows is the viewed day time itself (with
+        // any view override applied), every other clock its own total --
+        // so an overworld-named track in another dimension reads the
+        // overworld clock, not this dimension's day time.
+        let clock = |name: &str| {
+            if name == self.active_clock() {
+                view_day_time
+            } else {
+                self.named_clock_time(name)
+            }
+        };
         let mut sky = environment.sample(&horizon_client::environment::Sample {
-            day_time: self.view_day_time(),
+            day_time: view_day_time,
+            clock: Some(&clock),
             rain,
             thunder,
             blend: Some(&blend),
@@ -11769,6 +11880,7 @@ impl<'a> Game<'a> {
             bee_sounds: HashMap::new(),
             guardian_sounds: HashSet::new(),
             guardian_look_scratch: Vec::new(),
+            item_cells_scratch: Default::default(),
             dropped: Default::default(),
             next_entity: 0,
             ticked_entities_through: u32::MAX,
@@ -11918,6 +12030,7 @@ impl<'a> Game<'a> {
             polytone_post_ticks: 0.0,
             spectated_post_effect: None,
             spectated_effect_active: false,
+            spectated_camera_last: std::cell::Cell::new(None),
             experience_display: Default::default(),
             boats: Default::default(),
             leash_boats: Vec::new(),
@@ -12016,6 +12129,7 @@ impl<'a> Game<'a> {
             native_export: native_export::NativeExport::default(),
             visual_offset: 0,
             pending_render_capture: None,
+            pending_sign_edit: None,
             pending_bench: None,
             flight: None,
             control_camera: None,
@@ -12048,6 +12162,7 @@ impl<'a> Game<'a> {
             mod_phase,
             native_net: Default::default(),
             native_mod_screen: None,
+            mod_screen_detached_menu: None,
             native_screen_pointer: Default::default(),
             sky_darken_memo: Default::default(),
             water_plane_memo: Default::default(),
@@ -12169,6 +12284,7 @@ impl<'a> Game<'a> {
             lan_acting_permission: None,
             lan_acting_spawn_protection: None,
             lan_acting_entity: None,
+            guest_view_host: None,
             lan_acting_fake: false,
             lan_dig_events_held: false,
             fake_action: Default::default(),
@@ -12293,8 +12409,11 @@ pub(crate) fn run_with(
     }
     // A dedicated server too: vanilla's "Server Shutdown Thread" (`DedicatedServer.initServer`'s
     // shutdown hook) halts the server and saves its players and levels on SIGTERM, SIGINT or SIGHUP.
-    if options.execution_role.is_client()
-        || options.execution_role == execution_role::ExecutionRole::DedicatedServer
+    // A cache-only run (`--warm-cache`) never enters an event loop that would consume the counted
+    // request, so it keeps the default handling: one Ctrl-C or SIGTERM stops the preparation.
+    if (options.execution_role.is_client()
+        || options.execution_role == execution_role::ExecutionRole::DedicatedServer)
+        && !options.prepare_caches
     {
         horizon_threads::catch_stop_signals();
     }
@@ -12410,6 +12529,15 @@ pub(crate) fn run_with(
     mods::register_particles(options.execution_role);
     mods::freeze_declarations()?;
     mod_phase.advance(mod_api::__private::ModPhase::Setup)?;
+    // Only the caches: before the start's own marks in options.txt, so the player's first
+    // launch still is one.
+    if options.prepare_caches {
+        let cache_dir = std::env::current_dir()?.join(".horizon-cache");
+        horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+        Behaviours::set_cache_dir(cache_dir);
+        let settings = Settings::load(&Game::options_path());
+        return resource_load::prepare_caches(&options, &settings, vanilla_root, started);
+    }
     // Minecraft.<init>: read the last start's flag, then mark this one as not
     // finished until onGameLoadFinished. A dedicated server has no options.txt.
     if options.execution_role.is_client() {

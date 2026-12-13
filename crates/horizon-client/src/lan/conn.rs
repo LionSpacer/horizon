@@ -3118,6 +3118,9 @@ fn play(
         session.closed();
         return;
     }
+    // From here a duplicate login may kick this session (see `Shared::playing`): marking it
+    // only after the `Joined` above queued puts any such kick behind it in the hub's events.
+    shared.mark_playing(parts.uuid);
     let report = before_play
         .as_ref()
         .and_then(|before_play| shared.reached_play(before_play));
@@ -3408,10 +3411,17 @@ impl io_pool::Session for PlayConn {
         if let Some(NetEvent::Packet(_, _, bytes)) = self.deferred.take() {
             self.undrained.taken(bytes);
         }
-        let _ = self
+        if self
             .shared
             .events
-            .send_over_budget(NetEvent::Left(self.conn, reason));
+            .send_over_budget(NetEvent::Left(self.conn, reason))
+            .is_err()
+        {
+            log::warn!(
+                "Horizon: conn {}'s leave was dropped; the hub keeps its guest until a duplicate login replaces it",
+                self.conn
+            );
+        }
         self.shared.closing.fetch_add(1, Ordering::AcqRel);
     }
     fn closed(&mut self) {
