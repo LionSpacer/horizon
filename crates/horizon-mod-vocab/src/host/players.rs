@@ -1704,10 +1704,9 @@ pub trait PlayersBackendMut {
         state: BlockState,
     ) -> Result<(), PlayerWorldRefusal>;
     /// Side: server.
-    /// Side: server.
     /// Points that player's view at `entity` (`ClientboundSetCameraPacket`), as a spectator's
     /// click on an entity does, or with `None` back at the player. Only the client's view
-    /// changes: the server keeps no camera for the player, moves nothing and checks nothing, so
+    /// changes: the server only remembers which entity a mod pointed the view at (a disguise change points it again), moves nothing and checks nothing, so
     /// the game mode, position and chunks stay the player's own. The client follows an entity it
     /// tracks and ignores one it does not have, so a mod points the camera from
     /// `player_start_tracking` or at an entity the player sees. A client takes the view back on
