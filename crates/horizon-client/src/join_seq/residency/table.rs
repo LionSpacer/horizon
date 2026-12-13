@@ -8,7 +8,9 @@ use super::{
 mod uuid_index;
 use crate::join_seq::JoinSeq;
 use horizon_core::fast_hash::FxHashMap;
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
+use std::ops::Bound;
 use uuid_index::UuidIndex;
 
 /// Stable storage identity, never a cached element index.
@@ -59,6 +61,34 @@ pub struct EntityTable {
     rows: FxHashMap<NonZeroU32, ResidentRow>,
     extracted: FxHashMap<NonZeroU32, Location>,
     lifted: FxHashMap<Owner, usize>,
+    /// Every row's `(join, id)` in join order: what was admitted after a given join, without a walk of the lists.
+    by_join: BTreeSet<(JoinSeq, NonZeroU32)>,
+    /// The ids whose row was retired since the log was last taken (`take_removed`): what may have left the level.
+    removed: Vec<u32>,
+    /// The log outgrew its cap and was dropped: the next taker must look at everything.
+    removed_overflow: bool,
+}
+/// The most ids the removal log keeps before it is dropped for a full look.
+const REMOVED_LOG_CAP: usize = 1 << 20;
+/// Retire the row of `id` when it is filed at `location`, and note the id in the removal log. A macro over the
+/// fields, so that it can run while `pending` is being drained.
+macro_rules! forget_row {
+    ($table:expr, $id:expr, $location:expr) => {{
+        let (id, location): (NonZeroU32, Location) = ($id, $location);
+        if let Some(&row) = $table.rows.get(&id)
+            && row.location == location
+        {
+            $table.uuids.retire(id, row);
+            $table.rows.remove(&id);
+            $table.by_join.remove(&(row.location.join, id));
+            if $table.removed.len() >= REMOVED_LOG_CAP {
+                $table.removed.clear();
+                $table.removed_overflow = true;
+            } else {
+                $table.removed.push(id.get());
+            }
+        }
+    }};
 }
 impl EntityTable {
     /// Observe this game's existing structural-event sink.
@@ -71,6 +101,9 @@ impl EntityTable {
             rows: FxHashMap::default(),
             extracted: FxHashMap::default(),
             lifted: FxHashMap::default(),
+            by_join: BTreeSet::new(),
+            removed: Vec::new(),
+            removed_overflow: false,
         }
     }
     /// Check the current owner and id once, returning its already located value.
@@ -131,7 +164,7 @@ impl EntityTable {
         {
             return EntityLookup::Taken;
         }
-        forget_row(&mut self.rows, &mut self.uuids, id, location);
+        forget_row!(self, id, location);
         forget(&mut self.extracted, id, location);
         EntityLookup::Missing
     }
@@ -163,6 +196,7 @@ impl EntityTable {
                             .map_or_else(JoinSeq::next, |row| row.admission),
                     };
                     if let Some(old) = self.rows.insert(identity.id, row) {
+                        self.by_join.remove(&(old.location.join, identity.id));
                         debug_assert_eq!(old.location, location, "duplicate loaded entity id");
                         debug_assert_eq!(
                             old.details, identity.details,
@@ -171,11 +205,12 @@ impl EntityTable {
                     } else {
                         self.uuids.admit(identity.id, row);
                     }
+                    self.by_join.insert((location.join, identity.id));
                     self.extracted.remove(&identity.id);
                 }
                 Change::Remove(identity) => {
                     let location = location(identity);
-                    forget_row(&mut self.rows, &mut self.uuids, identity.id, location);
+                    forget_row!(self, identity.id, location);
                     forget(&mut self.extracted, identity.id, location);
                 }
                 Change::Extract(identity) => {
@@ -292,21 +327,49 @@ impl EntityTable {
         self.saved_uuid_updates.clear();
         self.uuids = UuidIndex::default();
         self.rows.clear();
+        self.by_join.clear();
+        self.removed.clear();
+        self.removed_overflow = true;
         self.extracted.clear();
         self.lifted.clear();
     }
-}
-fn forget_row(
-    rows: &mut FxHashMap<NonZeroU32, ResidentRow>,
-    uuids: &mut UuidIndex,
-    id: NonZeroU32,
-    location: Location,
-) {
-    if let Some(&row) = rows.get(&id)
-        && row.location == location
-    {
-        uuids.retire(id, row);
-        rows.remove(&id);
+    /// HORIZONBOT-SEAM: join-index. The ids whose row was retired since the last call, in the order it happened, with
+    /// repeats; `None` when the log was dropped (cap, or the table was reset) and the caller must look at everything.
+    /// A retired row is the only way an id the table held leaves a level through a list's own operations.
+    pub fn take_removed(&mut self) -> Option<Vec<u32>> {
+        self.drain();
+        if std::mem::take(&mut self.removed_overflow) {
+            self.removed.clear();
+            return None;
+        }
+        Some(std::mem::take(&mut self.removed))
+    }
+    /// Drops the removal log: a caller that looked at everything has seen what it holds.
+    pub fn clear_removed(&mut self) {
+        self.drain();
+        self.removed.clear();
+        self.removed_overflow = false;
+    }
+    /// HORIZONBOT-SEAM: join-index. The first row, in join order, whose join is above `after` (and at most `through`)
+    /// that `accept` takes: the rows are `(id, location)` and `accept` only reads the lists, never this table.
+    pub fn first_joined_after<T>(
+        &mut self,
+        after: JoinSeq,
+        through: Option<JoinSeq>,
+        mut accept: impl FnMut(u32, Location) -> Option<T>,
+    ) -> Option<(JoinSeq, u32, T)> {
+        self.drain();
+        let upper = through.map_or(Bound::Unbounded, |t| Bound::Included((t, NonZeroU32::MAX)));
+        let lower = Bound::Excluded((after, NonZeroU32::MAX));
+        for &(join, id) in self.by_join.range((lower, upper)) {
+            let Some(row) = self.rows.get(&id) else {
+                continue;
+            };
+            if let Some(found) = accept(id.get(), row.location) {
+                return Some((join, id.get(), found));
+            }
+        }
+        None
     }
 }
 fn forget(map: &mut FxHashMap<NonZeroU32, Location>, id: NonZeroU32, location: Location) {

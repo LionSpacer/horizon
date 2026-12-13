@@ -76,6 +76,17 @@ impl Game<'_> {
         if at.owner.dimension != self.dim.key() {
             return None;
         }
+        self.resident_handle_at(at, id)
+    }
+    /// The handle of entity `id` at the place the resident table files it (`at`, in the level in place): the owning
+    /// list's join search, and the id found there must be `id`. None for a kind the walk does not hold, and for a place
+    /// that does not hold it. Reads the lists only, never the table.
+    pub(in crate::game) fn resident_handle_at(
+        &self,
+        at: horizon_client::join_seq::residency::table::Location,
+        id: u32,
+    ) -> Option<EntityHandle> {
+        use horizon_client::join_seq::residency::Kind;
         let join = at.join;
         macro_rules! in_list {
             ($list:expr, $kind:ident) => {{
