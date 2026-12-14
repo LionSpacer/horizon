@@ -1822,7 +1822,8 @@ fn down_potion_tail(rest: &[u8]) -> Option<Vec<u8>> {
     for _ in 0..n {
         let id = r.varint().ok()?;
         let start = r.position();
-        skip::effect_details(&mut r).ok()?;
+        // Walked in a loop: the reader accepted a hidden-effect chain of any length, so the writer must too.
+        skip::effect_details_chain(&mut r).ok()?;
         match down_mob_effect(id) {
             Some(mapped) => {
                 changed |= mapped != id;
@@ -1854,7 +1855,7 @@ fn down_effect_list(r: &mut Reader) -> Result<Vec<u8>> {
     for _ in 0..n {
         let id = r.varint()?;
         let start = r.position();
-        skip::effect_details(r)?;
+        skip::effect_details_chain(r)?;
         if let Some(id) = down_mob_effect(id) {
             kept.varint(id);
             kept.bytes(r.since(start));
