@@ -108,7 +108,30 @@ impl Game<'_> {
         if sent && let Some(conn) = self.online_player_record(player).map(|record| record.conn) {
             self.send_tree_with_fresh_nodes(conn);
         }
-        sent
+        if !sent {
+            return false;
+        }
+        // The respawn made the client's new player with no item cooldowns, while the player's own keep
+        // running here (their tick sends only the expiry to them): send the time still left again, as a join
+        // sends it, without ending any of them.
+        let cooldowns = self.player_item_cooldowns(player).unwrap_or_default();
+        if !cooldowns.is_empty()
+            && let Some(conn) = self.online_player_record(player).map(|record| record.conn)
+            && let Some(host) = self.lan.as_ref()
+        {
+            for cooldown in cooldowns {
+                host.hub.send_to(
+                    conn,
+                    &horizon_protocol::packets::play::Clientbound::Cooldown(
+                        horizon_protocol::packets::play::Cooldown {
+                            group: cooldown.group,
+                            duration: cooldown.ticks_left,
+                        },
+                    ),
+                );
+            }
+        }
+        true
     }
 
     /// Sends the player to every other player again (`Hub::refresh_player`).
