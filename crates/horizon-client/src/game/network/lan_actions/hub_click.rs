@@ -506,6 +506,7 @@ impl Game<'_> {
         if !blocked {
             return false;
         }
+        drop(standing);
         if p.input == 5
             && let Some(host) = self.lan.as_mut()
         {
