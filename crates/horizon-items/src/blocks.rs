@@ -3,6 +3,7 @@
 mod decode;
 mod snapshot;
 use crate::Result;
+use horizon_world::level::removal::BreakExperience;
 use horizon_world::{
     level::{Behaviours, GameplayStateSource},
     registry::{BlockRegistry, BlockStateId},
@@ -303,6 +304,9 @@ pub struct BlockFacts {
     pub woods: HashMap<Arc<str>, Arc<str>>,
     /// The text a new sign of a content block starts with, for the signs that declare it.
     pub sign_texts: HashMap<Arc<str>, SignTextDefaults>,
+    /// The experience each block drops when broken (`spawnAfterBreak`), from its class
+    /// chain and `xpRange`: a content block copying a template carries the template's.
+    pub experience: HashMap<Arc<str>, BreakExperience>,
 }
 impl BlockFacts {
     pub fn load(root: &Path, registry: &BlockRegistry) -> Result<Self> {
@@ -341,6 +345,14 @@ impl BlockFacts {
         {
             log::debug!("block facts snapshot not written: {error}");
         }
+    }
+
+    /// Block until every background snapshot write from [`Self::store_snapshot`]
+    /// has finished. The game never needs this (a later start either finds the
+    /// snapshot or loads from the sources); a short-lived tool warming the
+    /// cache does, so its exit cannot abandon the write.
+    pub fn wait_for_snapshot_writes() {
+        snapshot::wait_for_writes();
     }
 
     /// Load both tables from one resource root, sharing each JSON decode.
@@ -454,6 +466,26 @@ impl BlockFacts {
                             .clone()
                     });
                 Some((b["name"].as_str()?, chain.collect()))
+            })
+            .collect();
+        let experience = behaviours["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let chain: Vec<&str> = b["class"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let range = &b["fields"]["xpRange"];
+                let uniform = range["minInclusive"]
+                    .as_i64()
+                    .zip(range["maxInclusive"].as_i64())
+                    .map(|(min, max)| (min as i32, max as i32));
+                let constant = range["value"].as_i64().map(|v| v as i32);
+                let kind = BreakExperience::from_behaviour(&chain, uniform, constant)?;
+                Some((Arc::from(b["name"].as_str()?), kind))
             })
             .collect();
         let woods = behaviours["blocks"]
@@ -593,6 +625,7 @@ impl BlockFacts {
                     .ok_or("missing air")?,
                 woods,
                 sign_texts,
+                experience,
             },
             extra,
         ))
@@ -608,6 +641,10 @@ impl BlockFacts {
     /// `SignBlock.getWoodType`'s name for a sign block.
     pub fn wood_type(&self, block: &str) -> Option<&str> {
         self.woods.get(block).map(|wood| &**wood)
+    }
+    /// What `block` drops as experience when broken, if anything.
+    pub fn experience(&self, block: &str) -> Option<BreakExperience> {
+        self.experience.get(block).copied()
     }
     /// A content sign's default text, when it declares one.
     pub fn sign_text(&self, block: &str) -> Option<SignTextDefaults> {
