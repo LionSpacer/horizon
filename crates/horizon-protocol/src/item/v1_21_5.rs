@@ -471,7 +471,8 @@ mod tests {
     }
 
     /// An entity-data compound's CustomName takes the JSON-string form (with the older
-    /// event spelling) when the raw value is written down.
+    /// event spelling) when the raw value is written down. Before 1.21.9 the typed kinds
+    /// are bare compounds: the pinned type VarInt is left out (and no renumbering happens).
     #[test]
     fn entity_data_custom_name_takes_the_json_form_when_written_down() {
         for (kind, typed) in [
@@ -490,9 +491,6 @@ mod tests {
                 Component::Raw(raw.data).write(kind, &mut w);
             }
             let mut r = Reader::new(&w.data);
-            if typed {
-                assert_eq!(r.varint().unwrap(), 54, "kind {kind}");
-            }
             let tag = r.nbt().unwrap();
             let Tag::String(json) = tag.get("CustomName").unwrap() else {
                 panic!("a JSON string CustomName for kind {kind}: {tag:?}");
@@ -521,7 +519,7 @@ mod tests {
         }
         let mut r = Reader::new(&w.data);
         assert_eq!(r.varint().unwrap(), 1);
-        assert_eq!(r.varint().unwrap(), 9);
+        // Before 1.21.9 the occupant's entity type VarInt (9 here) is not written.
         let tag = r.nbt().unwrap();
         let Tag::String(json) = tag.get("CustomName").unwrap() else {
             panic!("a JSON string CustomName: {tag:?}");
@@ -532,69 +530,95 @@ mod tests {
         assert_eq!(r.remaining(), 0);
     }
 
-    /// A legacy entity-data CustomName (a JSON string) is normalized to a component on
-    /// read, so writing it down again encodes it once, not twice.
+    /// A legacy bees CustomName (a JSON string) is normalized to a component on
+    /// read, so writing it down again encodes it once, not twice. Bees are the
+    /// entity-data layout a pre-1.21.9 sender can still be read into pinned form:
+    /// entity_data and block_entity_data from such a sender are bare compounds with
+    /// no type id to pin, so those reads are refused instead.
     #[test]
     fn a_legacy_custom_name_is_normalized_on_read_not_double_encoded_on_write() {
         let mut legacy = Writer::new();
-        legacy.varint(54);
+        legacy.varint(1);
         legacy.nbt(&Tag::compound([(
             "CustomName",
             Tag::String("{\"text\":\"Bob\"}".into()),
         )]));
+        legacy.varint(600);
+        legacy.varint(0);
         let pinned = {
             let _up = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Up);
-            match Component::read(component::ENTITY_DATA, &mut Reader::new(&legacy.data)).unwrap() {
+            match Component::read(component::BEES, &mut Reader::new(&legacy.data)).unwrap() {
                 Component::Raw(bytes) => bytes,
-                _ => panic!("entity data reads raw"),
+                _ => panic!("bees read raw"),
             }
         };
         let mut r = Reader::new(&pinned);
-        assert_eq!(r.varint().unwrap(), 54);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(
+            r.varint().unwrap(),
+            crate::adapter::pinned_ids::entity_type::BEE,
+            "the bee type a pre-1.21.9 sender does not send is put back"
+        );
         let tag = r.nbt().unwrap();
         assert_eq!(
             tag.get("CustomName"),
             Some(&Tag::String("Bob".into())),
             "normalized to the pinned component form: {tag:?}"
         );
+        assert_eq!(r.varint().unwrap(), 600);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
         let mut w = Writer::new();
         {
             let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
-            Component::Raw(pinned).write(component::ENTITY_DATA, &mut w);
+            Component::Raw(pinned).write(component::BEES, &mut w);
         }
         let mut r = Reader::new(&w.data);
-        assert_eq!(r.varint().unwrap(), 54);
+        assert_eq!(r.varint().unwrap(), 1);
         let tag = r.nbt().unwrap();
         assert_eq!(
             tag.get("CustomName"),
             Some(&Tag::String("\"Bob\"".into())),
             "encoded once, as a JSON string: {tag:?}"
         );
+        assert_eq!(r.varint().unwrap(), 600);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
     }
 
     /// From 1.21.5 the embedded text is a component already: a literal name that merely
-    /// looks like JSON keeps its quotation marks (no normalization).
+    /// looks like JSON keeps its quotation marks (no normalization). Exercised through
+    /// bees, the layout a pre-1.21.9 sender can still be read into pinned form.
     #[test]
     fn a_1_21_5_literal_quoted_name_is_not_parsed_as_json() {
         let mut sender = Writer::new();
-        sender.varint(54);
+        sender.varint(1);
         sender.nbt(&Tag::compound([(
             "CustomName",
             Tag::String("\"Bob\"".into()),
         )]));
+        sender.varint(600);
+        sender.varint(0);
         let read = {
             let _up = ids::renumbering(ServerVersion::V1_21_5.ids().unwrap(), Way::Up);
-            Component::read(component::ENTITY_DATA, &mut Reader::new(&sender.data)).unwrap()
+            Component::read(component::BEES, &mut Reader::new(&sender.data)).unwrap()
         };
         let Component::Raw(bytes) = read else {
-            panic!("entity data reads raw");
+            panic!("bees read raw");
         };
         let mut r = Reader::new(&bytes);
-        assert_eq!(r.varint().unwrap(), 54);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(
+            r.varint().unwrap(),
+            crate::adapter::pinned_ids::entity_type::BEE
+        );
         assert_eq!(
             r.nbt().unwrap().get("CustomName"),
             Some(&Tag::String("\"Bob\"".into()))
         );
+        assert_eq!(r.varint().unwrap(), 600);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
     }
 
     fn bytes(hex: &str) -> Vec<u8> {

@@ -574,9 +574,15 @@ impl Component {
                 } else if kind == component::BEES
                     && matches!(ids::active(),Some((ids,ids::Way::Down)) if ids.quirks.bees_without_entity_type)
                 {
-                    write_untyped_bees(bytes).ok()
+                    // A pre-1.21.5 client also reads the occupants' text as JSON strings: convert
+                    // first (the pinned type VarInts are still there), then leave those VarInts out.
+                    let converted = v1_21_5::write(kind, bytes).unwrap_or_else(|| bytes.to_vec());
+                    write_untyped_bees(&converted).ok()
                 } else if kind == component::ENTITY_DATA || kind == component::BLOCK_ENTITY_DATA {
-                    typed_entity_data_down(kind, bytes)
+                    // The same order: the pre-1.21.5 text conversion keeps the type VarInt,
+                    // this one strips it (before 1.21.9) or renumbers it (from 1.21.9).
+                    let converted = v1_21_5::write(kind, bytes).unwrap_or_else(|| bytes.to_vec());
+                    typed_entity_data_down(kind, &converted)
                 } else {
                     v1_21_5::write(kind, bytes)
                 }
@@ -872,16 +878,24 @@ fn write_legacy_container(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 /// Bees as a client before 1.21.9 writes them (a creative slot, a click), read into the pinned layout: each occupant
 /// gets the entity type VarInt of a bee (a bee nest holds nothing else); its entity data (a compound) and the two
-/// tick counts are kept as they are. The reverse of [`write_untyped_bees`].
+/// tick counts are kept as they are. A pre-1.21.5 sender's embedded custom names are JSON strings, normalized to
+/// components like [`v1_21_5::read`] does for the typed layouts it can still read. The reverse of
+/// [`write_untyped_bees`].
 fn read_untyped_bees(r: &mut Reader) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     let n = r.count(65536)?;
     w.varint(n as i32);
     for _ in 0..n {
         w.varint(crate::adapter::pinned_ids::entity_type::BEE);
-        let start = r.position();
-        r.nbt()?;
-        w.bytes(r.since(start));
+        if ids::quirks().components_before_1_21_5 {
+            let mut tag = r.nbt()?;
+            crate::adapter::client_session::text_down::sign_text_up(&mut tag);
+            w.nbt(&tag);
+        } else {
+            let start = r.position();
+            r.nbt()?;
+            w.bytes(r.since(start));
+        }
         w.varint(r.varint()?);
         w.varint(r.varint()?);
     }
