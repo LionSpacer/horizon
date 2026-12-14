@@ -5807,6 +5807,12 @@ impl Hub {
             g.far_sent_chunks.clear();
             g.chunk_queue.clear();
             g.far_queue.clear();
+            // `Tracker::clear` sends nothing, and a same-level respawn keeps the client's entities: they are
+            // removed first (as `respawn_with` does), so one that vanishes before the next tracking pass is
+            // not left standing on the client.
+            for id in g.tracker.ids() {
+                g.send(&C::RemoveEntities(play::RemoveEntities { ids: vec![id] }));
+            }
             g.tracker.clear();
             g.center = None;
             g.center_sent = None;
@@ -5864,11 +5870,13 @@ impl Hub {
     }
 
     /// The permission level of the player `uuid`: the one a connected guest's record holds (also
-    /// before they are placed), else what the server would give them now.
+    /// before they are placed), else what the server would give them now. A connectionless fake player
+    /// of a mod holds level 0 whatever its UUID's operator level is, so it does not answer: a real login
+    /// of that UUID gets the default.
     pub fn permission_of(&self, uuid: u128) -> u8 {
         self.guests
             .iter()
-            .find(|g| g.uuid == uuid)
+            .find(|g| g.uuid == uuid && g.participates_online())
             .map_or_else(|| self.default_permission(uuid), |g| g.permission)
     }
 
