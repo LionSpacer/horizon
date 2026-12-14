@@ -2508,6 +2508,7 @@ mod tests {
         assert_eq!(
             read.component(component::PROVIDES_BANNER_PATTERNS),
             Some(&Component::Raw(tag))
+        );
     }
 
     /// Until 26.1 every stack nested in a component is ItemStack.STREAM_CODEC, the count before the item
