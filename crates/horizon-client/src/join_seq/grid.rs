@@ -232,7 +232,9 @@ mod tests {
             grid.note(items[k % 2].join, items.len());
         }
         assert!(grid.all_dirty, "a log past the list's length starts over");
-        let want: Vec<usize> = (0..2).filter(|&i| items[i].at[0] < 20.0).collect();
-        assert_eq!(query(&mut grid, &items), Some(want));
+        // One item ends inside the query box, so a rebuild that dropped everything would be seen.
+        items[0].at = [10.5, 0.0, 0.0];
+        items[1].at = [70.0, 0.0, 0.0];
+        assert_eq!(query(&mut grid, &items), Some(vec![0]));
     }
 }
