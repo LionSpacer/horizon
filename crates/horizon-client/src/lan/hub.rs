@@ -5797,6 +5797,8 @@ impl Hub {
         // Overworld is being ticked.
         let level = self.guests[i].dimension.as_str().to_owned();
         let info = self.spawn_info_in(i, &level, 0, sea_level);
+        // The client closes its container in `handleRespawn`, as `respawn` and `change_level` close theirs.
+        self.close_container_for(i);
         self.guests.update(i, |g| {
             // The client drops its chunk cache on a Respawn: what it was sent is sent again
             // (`PlayerList.respawn` makes a new ServerPlayer with a new chunk sender).
@@ -5841,6 +5843,10 @@ impl Hub {
             g.sent_frozen = 0;
             g.sent_shoulders = [None; 2];
             g.sent_stuck = (0, 0);
+            // `PlayerList.respawn` sends the post effects: the new client player starts without them.
+            let list = g.post_effects.clone();
+            g.post_effects_dirty = false;
+            g.send(&C::PostEffects(play::PostEffects { effects: list }));
         });
         // `PlayerList.respawn` ends with `sendPlayerPermissionLevel`: the new client player has no operator level
         // yet (the command tree follows from the caller, which asks the permission nodes).
