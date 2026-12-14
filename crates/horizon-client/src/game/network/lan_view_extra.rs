@@ -236,7 +236,7 @@ impl Game<'_> {
             let menu = host.menus.entry(viewer).or_default();
             menu.view_drag = p.button & 3 == 1;
             if let (1, Some(_)) = (p.button & 3, slot) {
-                menu.view_drag_slots.push(p.slot);
+                menu.view_drag_slots.push(i32::from(p.slot));
             } else if p.button & 3 != 1 {
                 menu.view_drag_slots.clear();
             }
