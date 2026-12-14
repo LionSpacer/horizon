@@ -223,6 +223,19 @@ impl Game<'_> {
             .map(|offset| self.entity(id.checked_add(offset)?))
             .collect()
     }
+    /// The item stack middle-clicking the entity produces (`Entity.getPickResult`),
+    /// on either side, without range checks. None for players, kinds without a pick
+    /// result, or a stale handle.
+    pub(super) fn entity_pick_result(
+        &self,
+        entity: EntityRef,
+    ) -> Option<horizon_client::items::ItemStack> {
+        let id = match self.native_entity_read_target(entity)? {
+            Target::Player | Target::Guest(_) => return None,
+            _ => i32::try_from(entity.id()).ok()?,
+        };
+        self.pick_result_of(id)
+    }
     /// The level `dimension` (`minecraft:the_nether`) as a handle: on a client,
     /// the level it shows, whatever the server calls it, or one the server opened
     /// for viewing (`client_level_key`). None with no world open, or for a
@@ -674,6 +687,23 @@ impl Game<'_> {
             .with_level(|b, level, ticks| b.update_from_neighbour_shapes(level, ticks, at, state));
         let _ = self.process_level_events();
         Some(shaped)
+    }
+    /// `level_update_from_neighbour_shapes_typed`: the state `Block.updateFromNeighbourShapes`
+    /// gives `state` at `pos`. Writes nothing; ticks neighbour shapes ask for are queued.
+    pub(super) fn level_update_from_neighbour_shapes_typed(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockStateId,
+    ) -> Result<BlockStateId, mod_api::LevelWriteError> {
+        if !self.native_level_write_position(level, pos)? {
+            return Ok(state);
+        }
+        let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+        let shaped = self
+            .with_level(|b, level, ticks| b.update_from_neighbour_shapes(level, ticks, at, state));
+        let _ = self.process_level_events();
+        Ok(shaped)
     }
     /// Destroy a block in the level in place (`Level.destroyBlock`), optionally dropping
     /// resources with `tool` (None is an empty hand). With `collect`, return the dropped
