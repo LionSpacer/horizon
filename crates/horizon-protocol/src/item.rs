@@ -2380,6 +2380,77 @@ mod tests {
     }
 
     #[test]
+    fn direct_trim_material_is_dispatched_through_slot_write_per_version() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let written = |version: ServerVersion, palette_id: &str| {
+            let mut stack = Stack::new(1012, 1);
+            stack.added = vec![(
+                component::TRIM,
+                Component::TrimDirect {
+                    material: TrimHolder::Direct(TrimMaterial {
+                        palette_id: palette_id.into(),
+                        description: Tag::String("Inline material".into()),
+                    }),
+                    pattern: TrimHolder::Direct(TrimPattern {
+                        asset_id: "minecraft:coast".into(),
+                        description: Tag::String("Inline pattern".into()),
+                        decal: false,
+                    }),
+                },
+            )];
+            let mut w = Writer::new();
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            Slot::write(&Some(stack), &mut w);
+            w.data
+        };
+        let contains = |bytes: &[u8], needle: &[u8]| {
+            bytes.windows(needle.len()).any(|window| window == needle)
+        };
+        // Gold is an asset group through the version-aware writer, not the pinned palette form.
+        let gold = written(ServerVersion::V1_21_5, "minecraft:gold");
+        assert!(contains(
+            &gold,
+            b"\x04gold\x01\x0eminecraft:gold\x0bgold_darker"
+        ));
+        assert!(!contains(
+            &gold,
+            b"\x0eminecraft:gold\x08\x00\x0fInline material"
+        ));
+        // Copper has no darker override before 1.21.10, and does from 1.21.10 on.
+        let copper_older = written(ServerVersion::V1_21_8, "minecraft:copper");
+        assert!(contains(&copper_older, b"\x06copper\x00"));
+        assert!(!contains(&copper_older, b"copper_darker"));
+        let copper_newer = written(ServerVersion::V1_21_11, "minecraft:copper");
+        assert!(contains(
+            &copper_newer,
+            b"\x06copper\x01\x10minecraft:copper\x0dcopper_darker"
+        ));
+        // A palette without a darker variant stays an empty override map.
+        let resin = written(ServerVersion::V1_21_11, "minecraft:resin");
+        assert!(contains(&resin, b"\x05resin\x00"));
+        assert!(!contains(&resin, b"resin_darker"));
+        // 1.21.4 keeps the pinned palette layout through the component writer.
+        let mut palette = Writer::new();
+        let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+        Component::TrimDirect {
+            material: TrimHolder::Direct(TrimMaterial {
+                palette_id: "minecraft:gold".into(),
+                description: Tag::String("Inline material".into()),
+            }),
+            pattern: TrimHolder::Direct(TrimPattern {
+                asset_id: "minecraft:coast".into(),
+                description: Tag::String("Inline pattern".into()),
+                decal: false,
+            }),
+        }
+        .write(component::TRIM, &mut palette);
+        assert!(contains(
+            &palette.data,
+            b"\x00\x0eminecraft:gold\x08\x00\x0fInline material"
+        ));
+    }
+
+    #[test]
     fn components_read_past_keep_their_bytes() {
         // Vanilla 26.3's encoding (tools/test_item_wire_parity.py) of a chestplate's
         // armour trim (decoded: both holders are references), a banner's patterns
