@@ -3944,6 +3944,7 @@ impl Game<'_> {
                 MobEvent::VillagerMeet { mob, other } => self.villager_meet(mob, other),
                 MobEvent::VillagerTrade { mob, player } => self.villager_traded_by(mob, player),
                 MobEvent::VillagerOffers { mob } => self.merchant_offers_generated(mob),
+                MobEvent::VillagerRestock { mob } => self.merchant_restock_offers(mob),
                 MobEvent::VillagerRestocked { mob } => self.merchant_restocked(mob),
                 MobEvent::VillagerBirth {
                     parent,
@@ -6094,7 +6095,9 @@ impl Game<'_> {
             );
             let refused = self.vehicle_refuses_projectile(p, id, kind, damage_type);
             if !refused {
-                self.arrow_hits_cart(i, amount, p.velocity, burning, creative, p.owner, p.guest);
+                self.arrow_hits_cart(
+                    i, amount, p.velocity, burning, creative, p.owner, p.guest, p.id,
+                );
             }
             self.finish_arrow_hit(
                 arrow,
@@ -6139,8 +6142,9 @@ impl Game<'_> {
             return Ok(());
         }
         let atp = [at.x, at.y, at.z];
-        // Projectile.onHit: the landing is heard.
-        self.projectile_landed_event(p.id, p.owner, atp);
+        // Projectile.onHit: the landing is heard, as the shooter's, even in
+        // the turn of the player it hit.
+        self.projectile_landed_by(p.id, p.owner, p.guest, atp);
         // Both fireballs keep the `fireball` damage kind (a small one is
         // refused by a ghast's fire immunity, a large one's direct hit from
         // a player reflects: the arms below mark it via `damage_projectile`).
