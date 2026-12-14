@@ -314,7 +314,7 @@ fn a_guests_use_item_packet_is_heard_before_the_item_is_used() {
     crate::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_packet_game(|game| {
-            let use_item = |game: &mut Game<'_>, hand: u8, sequence: i32| {
+            let use_item = |game: &mut Game<'_>, hand: i32, sequence: i32| {
                 game.lan_guest_packet(
                     12,
                     S::UseItem(play::UseItem {
