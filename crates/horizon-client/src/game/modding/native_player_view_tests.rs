@@ -437,6 +437,7 @@ fn the_workstation_view_reaches_the_targets_furnace() {
         game.lan.as_mut().unwrap().hub.open_container(
             13,
             "minecraft:furnace",
+            None,
             horizon_core::nbt::Tag::String("furnace".into()),
             pos,
             Slots::Block(pos),
@@ -482,6 +483,7 @@ fn the_workstation_view_reaches_the_targets_brewing_stand() {
         game.lan.as_mut().unwrap().hub.open_container(
             13,
             "minecraft:brewing_stand",
+            None,
             horizon_core::nbt::Tag::String("brewing".into()),
             pos,
             Slots::Block(pos),
