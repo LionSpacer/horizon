@@ -222,6 +222,15 @@ impl Hub {
             .collect()
     }
 
+    /// The viewers (their UUIDs) whose open view shows `target`'s storage.
+    pub fn viewers_of(&self, target: u128) -> Vec<u128> {
+        self.player_views
+            .iter()
+            .filter(|(_, (_, v))| v.target == target)
+            .map(|(viewer, _)| *viewer)
+            .collect()
+    }
+
     /// After the game changed `target`'s cursor or crafting grid for a view: their screen is told
     /// when they have no other menu open (`write_player_view`'s send).
     pub fn tell_view_target(&mut self, target: u128) {

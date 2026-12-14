@@ -152,6 +152,33 @@ impl Game<'_> {
         true
     }
 
+    /// A click of `conn` on their own menu replaces the quick craft state their menu shares with the viewers of
+    /// it: a drag a viewer had open on that menu is over, and its end must not distribute the viewer's cursor
+    /// over slots the viewer did not pick.
+    pub(super) fn lan_end_view_drags_on(&mut self, conn: u32) {
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        let Some(uuid) = host.hub.guest(conn).map(|g| g.uuid) else {
+            return;
+        };
+        for viewer in host.hub.viewers_of(uuid) {
+            let Some(viewer_conn) = host
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == viewer)
+                .map(|g| g.conn)
+            else {
+                continue;
+            };
+            if let Some(menu) = host.menus.get_mut(&viewer_conn) {
+                menu.view_drag = false;
+                menu.view_drag_slots.clear();
+            }
+        }
+    }
+
     /// The viewer's click, drag packet or double click on the open menu of `target`, when it
     /// names one of that menu's own slots. A drag that has touched them is the menu's from then
     /// on: its end and its other packets go there (slots of the target's inventory it also
@@ -173,6 +200,7 @@ impl Game<'_> {
             && let Some(menu) = self.lan.as_mut().and_then(|h| h.menus.get_mut(&viewer))
         {
             menu.view_drag = false;
+            menu.view_drag_slots.clear();
         }
         let dragging = self
             .lan
@@ -205,7 +233,13 @@ impl Game<'_> {
         if p.input == 5
             && let Some(host) = self.lan.as_mut()
         {
-            host.menus.entry(viewer).or_default().view_drag = p.button & 3 == 1;
+            let menu = host.menus.entry(viewer).or_default();
+            menu.view_drag = p.button & 3 == 1;
+            if let (1, Some(_)) = (p.button & 3, slot) {
+                menu.view_drag_slots.push(p.slot);
+            } else if p.button & 3 != 1 {
+                menu.view_drag_slots.clear();
+            }
         }
         if handled {
             self.lan_sync_station_view(target);

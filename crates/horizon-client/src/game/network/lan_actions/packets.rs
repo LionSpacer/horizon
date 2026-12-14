@@ -839,6 +839,7 @@ impl Game<'_> {
                 }
             }
             S::ContainerClick(p) => {
+                self.lan_end_view_drags_on(conn);
                 // The mods' veto precedes every implementation of the click.
                 if self.lan_container_click_vetoed(conn, &p)
                     || self.lan_menu_click_vetoed(conn, &p)

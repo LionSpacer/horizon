@@ -219,7 +219,19 @@ impl Game<'_> {
                 ((p.button >> 2) & 3) as u8,
                 host.menus
                     .get(&conn)
-                    .map(|menus| menus.quick_craft_slots(p.container).to_vec())
+                    .map(|menus| {
+                        // A drag of a workstation view that has reached the target's menu: the hub's own was
+                        // canceled there, the slots it added are the ones the menu recorded.
+                        if menus.view_drag {
+                            menus
+                                .view_drag_slots
+                                .iter()
+                                .filter_map(|&s| usize::try_from(s).ok())
+                                .collect()
+                        } else {
+                            menus.quick_craft_slots(p.container).to_vec()
+                        }
+                    })
                     .unwrap_or_default(),
             ),
         };
@@ -256,9 +268,26 @@ impl Game<'_> {
             return true;
         };
         host.hub.cancel_drag(conn, p.container);
-        // A canceled workstation-view drag must not leave the view's drag open.
+        // A canceled workstation-view drag must not leave the view's drag open, nor the quick craft it started
+        // on the target's menu: its end would distribute the viewer's cursor over the slots it added.
+        let target_menu = host.hub.view_of_player(uuid).and_then(|view| {
+            host.hub
+                .guests
+                .iter()
+                .find(|g| g.placed && g.uuid == view.target)
+                .and_then(|g| Some((g.conn, g.menu.as_ref()?.window)))
+        });
+        if let Some((target, window)) = target_menu
+            && host.menus.get(&conn).is_some_and(|m| m.view_drag)
+        {
+            if let Some(menu) = host.menus.get_mut(&target) {
+                menu.reset_quick_craft(window);
+            }
+            host.hub.resend_menu(target, window, &self.world);
+        }
         if let Some(menu) = host.menus.get_mut(&conn) {
             menu.view_drag = false;
+            menu.view_drag_slots.clear();
             // The drag an engine menu keeps ends empty too, or its end packet would still distribute the cursor.
             menu.reset_quick_craft(p.container);
         }

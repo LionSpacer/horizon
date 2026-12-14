@@ -141,6 +141,25 @@ impl Game<'_> {
     /// False for a player, a mob whose pose follows from its state, any other kind and a stale
     /// handle.
     pub(super) fn entity_set_pose(&mut self, entity: EntityRef, pose: Pose) -> bool {
+        // A goat's pose change can grow its box (landing from a long jump): the game's own handler moves it to
+        // a free spot, which needs the world.
+        if let Some(Target::Mob(id)) = self.native_entity_target(entity)
+            && self
+                .mobs
+                .iter()
+                .any(|m| m.id == id && m.species() == Species::Goat)
+        {
+            let mut mobs = self.mobs.lift();
+            let w = self.mob_world_base(&[]);
+            let taken = mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
+                horizon_client::mobs::goat::set_pose(m, &w, pose_id(pose));
+                m.needs_sync = true;
+                true
+            });
+            self.mobs
+                .restore(mobs, horizon_client::join_seq::RestoreOrder::SurvivorsFirst);
+            return taken;
+        }
         self.native_mob_state_mut(entity, |m| {
             horizon_client::mobs::sync::assign_pose(m, pose_id(pose))
         })
