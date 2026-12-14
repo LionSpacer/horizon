@@ -8,12 +8,16 @@
 //! exit portal, the egg and the next gateway; and its rendering and boss bar.
 #[path = "dragon/death.rs"]
 mod death;
+#[path = "dragon/path.rs"]
+mod path;
 #[path = "dragon/rays.rs"]
 mod rays;
 #[path = "dragon/residency.rs"]
 mod residency;
 #[path = "dragon/save_lending.rs"]
 mod save_lending;
+#[path = "dragon/sync.rs"]
+mod sync;
 #[path = "dragon/walls.rs"]
 mod walls;
 use super::api_values::TryIntoApi;
@@ -165,6 +169,21 @@ enum Respawn {
     Pillars,
     Summoning,
 }
+impl Respawn {
+    fn to_mod_api(self) -> mod_api::DragonRespawnStage {
+        match self {
+            Self::Start => mod_api::DragonRespawnStage::Start,
+            Self::Preparing => mod_api::DragonRespawnStage::PreparingToSummonPillars,
+            Self::Pillars => mod_api::DragonRespawnStage::SummoningPillars,
+            Self::Summoning => mod_api::DragonRespawnStage::SummoningDragon,
+        }
+    }
+}
+impl Fight {
+    pub(super) fn respawn_stage(&self) -> Option<mod_api::DragonRespawnStage> {
+        self.respawn.map(|(s, _)| s.to_mod_api())
+    }
+}
 /// One of `EnderDragonFight.respawnCrystals`: an `EntityReference` to an end
 /// crystal, by its UUID. Files older Horizon builds wrote kept the crystal's
 /// block under `horizon_respawn_crystals` instead: such an entry is matched by
@@ -281,6 +300,8 @@ pub(super) struct Crystal {
     pub beam: Option<[i32; 3]>,
     /// `setPermanentlyInvulnerable` (respawned spike crystals).
     pub invulnerable: bool,
+    /// `Entity.remainingFireTicks`, saved as `Fire` (`Tag::Short`).
+    pub fire_ticks: i32,
     /// `onGround` and `fallDistance`: a crystal never moves itself, so they stay
     /// as loaded until `/tp` grounds it or a cobweb or powder snow resets the
     /// fall (`crystal.rs`).
@@ -536,6 +557,8 @@ pub(in crate::game) struct Dragon {
     strafe_request: Option<FightWho>,
     /// `Mob.isNoAi` (`NoAI`): it flaps in place, with no phase or flight.
     pub(super) no_ai: bool,
+    /// `Mob.isLeftHanded` (`LeftHanded`, bit 1 of `Mob.DATA_MOB_FLAGS_ID`).
+    pub(super) left_handed: bool,
     /// `Entity.isSilent` as a server sent it (`Entity.DATA_SILENT`): the
     /// client copy's, which keeps its flaps and growls quiet. The server's
     /// dragon reads its saved `Silent` instead (`Game::dragon_silent`).
@@ -652,8 +675,8 @@ fn shrugs(direct: Option<&ProjectileKind>) -> bool {
         direct,
         Some(
             ProjectileKind::Arrow { .. }
-            | ProjectileKind::Trident { .. }
-            | ProjectileKind::WindCharge,
+                | ProjectileKind::Trident { .. }
+                | ProjectileKind::WindCharge,
         )
     )
 }
@@ -789,6 +812,7 @@ impl Dragon {
             nearest_crystal: None,
             strafe_request: None,
             no_ai: false,
+            left_handed: false,
             silent: false,
             random: LegacyRandom::new(seed),
             client_random: LegacyRandom::new(seed.wrapping_add(1)),
@@ -868,6 +892,16 @@ impl Dragon {
             Vec3::new(p.x - w / 2.0, p.y, p.z - w / 2.0),
             Vec3::new(p.x + w / 2.0, p.y + h, p.z + w / 2.0),
         )
+    }
+    /// The parts' boxes at a partial tick, as `EntityHitboxDebugRenderer.showHitboxes`
+    /// draws each `EnderDragonPart`: `getBoundingBox().move(getPosition(pt) - position())`,
+    /// from where `EnderDragon.aiStep` left the part last tick (`xo`) to where it is now.
+    pub(in crate::game) fn part_boxes_at(&self, alpha: f32) -> [Aabb; 8] {
+        std::array::from_fn(|i| {
+            let (now, old) = (self.parts[i].0, self.parts[i].1);
+            self.part_box(i)
+                .move_by(old.lerp(now, f64::from(alpha)).subtract(now))
+        })
     }
     /// `EnderDragonPart.hurtServer`: `isInvulnerableToBase` refuses fire
     /// (the dragon's type is fire immune) before `EnderDragon.hurt`.
@@ -1315,11 +1349,11 @@ impl Game<'_> {
         horizon_client::save::dimension_dir(&self.world_root, "minecraft:the_end").join(FIGHT_FILE)
     }
     /// The saved fight, or `createDefault` with the gateways shuffled by the seed.
-    fn load_fight(&mut self) {
+    pub(super) fn load_fight(&mut self) {
         if self.fight.loaded {
             return;
         }
-        let tag = horizon_client::save::read_dat(&self.fight_path());
+        let tag = horizon_client::save::read_saved_dat(&self.fight_path());
         let data = tag.as_ref().and_then(|t| t.get("data"));
         let flag = |k: &str, default: bool| match data.and_then(|d| d.get(k)) {
             Some(Tag::Byte(v)) => *v != 0,
@@ -1583,45 +1617,53 @@ impl Game<'_> {
             return;
         }
         self.load_fight();
-        // updatePlayers, every 20 ticks.
-        self.fight.player_scan += 1;
-        if self.fight.player_scan >= 20 {
-            self.fight.player_scan = 0;
-            self.fight.players = self.fight_has_players();
+        let mut canceled = false;
+        if mod_api::__private::listened(mod_api::HookId::DragonFightTick)
+            && let Some(level) = self.native_level_here()
+        {
+            self.native_dragon_fight_tick(level, &mut canceled);
         }
-        if !self.arena_loaded() {
-            return;
-        }
-        // The spikes' crystals are not placed here: `EndSpikeFeature.placeSpike`
-        // adds them once, as fresh entities of the generating chunk, so a
-        // destroyed one stays destroyed.
-        if self.fight.players {
-            if self.fight.needs_scan {
-                self.scan_state();
-                self.fight.needs_scan = false;
-                self.fight.dirty = true;
+        if !canceled {
+            // updatePlayers, every 20 ticks.
+            self.fight.player_scan += 1;
+            if self.fight.player_scan >= 20 {
+                self.fight.player_scan = 0;
+                self.fight.players = self.fight_has_players();
             }
-            if self.fight.respawn.is_some() {
-                self.tick_respawn();
+            if !self.arena_loaded() {
+                return;
             }
-            if !self.fight.killed {
-                // Without a dragon of its own, or 1200 ticks after it last
-                // ticked, the fight takes the End's dragon or makes one
-                // (`findOrCreateDragon`).
-                let look = match self.fight.dragon_uuid {
-                    None => true,
-                    Some(_) => {
-                        self.fight.dragon_unseen += 1;
-                        self.fight.dragon_unseen >= 1200
-                    }
-                };
-                if look {
-                    self.find_or_create_dragon();
-                    self.fight.dragon_unseen = 0;
+            // The spikes' crystals are not placed here: `EndSpikeFeature.placeSpike`
+            // adds them once, as fresh entities of the generating chunk, so a
+            // destroyed one stays destroyed.
+            if self.fight.players {
+                if self.fight.needs_scan {
+                    self.scan_state();
+                    self.fight.needs_scan = false;
+                    self.fight.dirty = true;
                 }
-                self.fight.crystal_scan += 1;
-                if self.fight.crystal_scan >= 100 {
-                    self.count_crystals();
+                if self.fight.respawn.is_some() {
+                    self.tick_respawn();
+                }
+                if !self.fight.killed {
+                    // Without a dragon of its own, or 1200 ticks after it last
+                    // ticked, the fight takes the End's dragon or makes one
+                    // (`findOrCreateDragon`).
+                    let look = match self.fight.dragon_uuid {
+                        None => true,
+                        Some(_) => {
+                            self.fight.dragon_unseen += 1;
+                            self.fight.dragon_unseen >= 1200
+                        }
+                    };
+                    if look {
+                        self.find_or_create_dragon();
+                        self.fight.dragon_unseen = 0;
+                    }
+                    self.fight.crystal_scan += 1;
+                    if self.fight.crystal_scan >= 100 {
+                        self.count_crystals();
+                    }
                 }
             }
         }
@@ -1698,8 +1740,10 @@ impl Game<'_> {
             return;
         }
         let c = self.crystals.remove(index);
+        let has_fight = self.dimension_type().has_ender_dragon_fight;
         // Read before the blast, which can take other respawn crystals.
-        let respawn_crystal = self.fight.respawn.is_some() && self.is_respawn_crystal(&c);
+        let respawn_crystal =
+            has_fight && self.fight.respawn.is_some() && self.is_respawn_crystal(&c);
         if damage == CrystalDamage::Direct {
             let at = [c.position.x, c.position.y, c.position.z];
             // The blast's damage source carries the player, so the dragon
@@ -1728,7 +1772,9 @@ impl Game<'_> {
             self.combat.explosion_in_water = false;
             self.fight.blast_by = None;
         }
-        self.crystal_destroyed(index, &c, by, respawn_crystal);
+        if has_fight {
+            self.crystal_destroyed(index, &c, by, respawn_crystal);
+        }
     }
     /// `EndCrystal.onDestroyedBy`: also called before removal by EndCrystal.kill.
     fn crystal_destroyed(
@@ -1738,8 +1784,12 @@ impl Game<'_> {
         by: Option<FightWho>,
         respawn_crystal: bool,
     ) {
+        if !self.dimension_type().has_ender_dragon_fight {
+            return;
+        }
         if respawn_crystal {
             self.abort_respawn();
+            self.fire_end_crystal_destroyed_hook(c, true);
             return;
         }
         // EnderDragonFight.onCrystalDestroyed.
@@ -1756,21 +1806,41 @@ impl Game<'_> {
             let at = Vec3::new(p.x.floor(), p.y.floor(), p.z.floor());
             nearest_enemy(&self.fight_players(), at, None, |_| true).map(|p| p.who)
         });
-        let Some(d) = self.dragon.as_mut() else {
+        if let Some(d) = self.dragon.as_mut() {
+            if d.nearest_crystal == Some(index) {
+                d.nearest_crystal = None;
+                self.hurt_dragon(0, 10.0, true, player, DamageKind::Explosion);
+            } else if let Some(n) = d.nearest_crystal.as_mut()
+                && *n > index
+            {
+                *n -= 1;
+            }
+            let target =
+                player.and_then(|who| self.fight_players().into_iter().find(|p| p.who == who));
+            if let Some(d) = self.dragon.as_mut() {
+                d.strafe_after_crystal(target.as_ref());
+            }
+        }
+        self.fire_end_crystal_destroyed_hook(c, false);
+    }
+    fn fire_end_crystal_destroyed_hook(&mut self, c: &Crystal, respawn_crystal: bool) {
+        if !mod_api::__private::listened(mod_api::HookId::EndCrystalDestroyed) {
+            return;
+        }
+        let Some(level) = self.native_level_here() else {
             return;
         };
-        if d.nearest_crystal == Some(index) {
-            d.nearest_crystal = None;
-            self.hurt_dragon(0, 10.0, true, player, DamageKind::Explosion);
-        } else if let Some(n) = d.nearest_crystal.as_mut()
-            && *n > index
-        {
-            *n -= 1;
+        let pos = [c.position.x, c.position.y, c.position.z];
+        self.native_end_crystal_destroyed(level, pos, respawn_crystal);
+    }
+    fn fire_dragon_respawn_stage_hook(&mut self, stage: mod_api::DragonRespawnStage) {
+        if !mod_api::__private::listened(mod_api::HookId::DragonRespawnStage) {
+            return;
         }
-        let target = player.and_then(|who| self.fight_players().into_iter().find(|p| p.who == who));
-        if let Some(d) = self.dragon.as_mut() {
-            d.strafe_after_crystal(target.as_ref());
-        }
+        let Some(level) = self.native_level_here() else {
+            return;
+        };
+        self.native_dragon_respawn_stage(level, stage);
     }
     /// Targets for projectiles: dragon parts and crystals.
     pub(super) fn special_targets(&self) -> Vec<(u32, Aabb)> {
@@ -2333,67 +2403,12 @@ impl Game<'_> {
     /// `findPath` (A* over the adjacency masks), optionally ending at `last`.
     fn dragon_path(&mut self, from: usize, to: usize, last: Option<[i32; 3]>) -> Option<Path> {
         let nodes = self.dragon_nodes();
-        let dist = |a: [i32; 3], b: [i32; 3]| {
-            (((a[0] - b[0]).pow(2) + (a[1] - b[1]).pow(2) + (a[2] - b[2]).pow(2)) as f32).sqrt()
-        };
         let min = if self.own_fight_crystals().is_none_or(|c| c == 0) {
             12
         } else {
             0
         };
-        let mut g = [f32::MAX; 24];
-        let mut came = [usize::MAX; 24];
-        let mut closed = [false; 24];
-        let mut open = vec![from];
-        g[from] = 0.0;
-        let mut closest = from;
-        while !open.is_empty() {
-            let (k, &cur) = open
-                .iter()
-                .enumerate()
-                .min_by(|a, b| {
-                    (g[*a.1] + dist(nodes[*a.1], nodes[to]))
-                        .total_cmp(&(g[*b.1] + dist(nodes[*b.1], nodes[to])))
-                })
-                .expect("open set");
-            open.swap_remove(k);
-            if cur == to {
-                closest = to;
-                break;
-            }
-            if dist(nodes[cur], nodes[to]) < dist(nodes[closest], nodes[to]) {
-                closest = cur;
-            }
-            closed[cur] = true;
-            for i in min..24 {
-                if ADJACENCY[cur] & (1 << i) != 0 && !closed[i] {
-                    let tentative = g[cur] + dist(nodes[cur], nodes[i]);
-                    if tentative < g[i] {
-                        g[i] = tentative;
-                        came[i] = cur;
-                        if !open.contains(&i) {
-                            open.push(i);
-                        }
-                    }
-                }
-            }
-        }
-        if closest == from && from != to {
-            return None;
-        }
-        let mut list = vec![nodes[closest]];
-        let mut n = closest;
-        while came[n] != usize::MAX {
-            n = came[n];
-            list.insert(0, nodes[n]);
-        }
-        if let Some(l) = last {
-            list.push(l);
-        }
-        Some(Path {
-            nodes: list,
-            next: 0,
-        })
+        path::find_dragon_path(&nodes, min, from, to, last)
     }
     fn next_target(&mut self, path: &mut Option<PathBox>) -> Option<Vec3> {
         let p = path.as_mut()?;
@@ -4222,7 +4237,8 @@ impl Dragon {
             if self.persistent {
                 map.insert("PersistenceRequired".into(), Tag::Byte(1));
             }
-            // Mob.addAdditionalSaveData writes NoAI only when set.
+            // Mob.addAdditionalSaveData always writes LeftHanded and writes NoAI only when set.
+            map.insert("LeftHanded".into(), Tag::Byte(i8::from(self.left_handed)));
             if self.no_ai {
                 map.insert("NoAI".into(), Tag::Byte(1));
             }
@@ -4258,6 +4274,7 @@ impl Dragon {
             d.equipment = horizon_items::equipment::Equipment::read(equipment);
         }
         d.no_ai = matches!(tag.get("NoAI"), Some(Tag::Byte(b)) if *b != 0);
+        d.left_handed = horizon_client::entity_nbt::flag(tag, "LeftHanded");
         Some(d)
     }
 }
@@ -4380,27 +4397,7 @@ impl Game<'_> {
     pub(super) fn lan_dragon_state(&self) -> Option<horizon_client::lan::entity::EntityState> {
         use horizon_protocol::entity_data::{Value, serializer};
         let d = self.dragon.as_ref().filter(|d| d.id != 0)?;
-        let mut meta = Vec::new();
-        let health = d.health.max(0.0);
-        if health != 1.0 {
-            meta.push((9, serializer::FLOAT, Value::Float(health)));
-        }
-        // Mob.DATA_MOB_FLAGS_ID: aggressive is 4.
-        if d.aggressive {
-            meta.push((15, serializer::BYTE, Value::Byte(4)));
-        }
-        let phase = d.phase.id();
-        if phase != 10 {
-            meta.push((16, serializer::INT, Value::Int(phase)));
-        }
-        // Mob.DATA_MOB_FLAGS_ID: NoAI is its first bit.
-        if d.no_ai {
-            meta.push((15, serializer::BYTE, Value::Byte(1)));
-        }
-        // Entity.DATA_SILENT: each client's copy keeps its flaps and growls quiet.
-        if self.dragon_silent() {
-            meta.push((4, serializer::BOOLEAN, Value::Bool(true)));
-        }
+        let meta = d.lan_meta(self.dragon_silent());
         Some(horizon_client::lan::entity::EntityState {
             id: d.id as i32,
             uuid: super::lan::entity_uuid(d.id),
@@ -4518,10 +4515,8 @@ impl Game<'_> {
             f64::from(above[1]),
             f64::from(above[2]),
         );
-        // EndCrystal's constructor: `this.random.nextInt(100000)`, the crystal's own random.
-        let drawn = random_source::entity().next_int_bound(100_000).unwrap_or(0);
         let at = Vec3::new(x + 0.5, y, z + 0.5);
-        let time = Crystal::start_time(at, drawn, self.clock.still());
+        let time = Crystal::initial_time(at, self.clock.still());
         // EndCrystal's constructor takes an id from the entity counter, so
         // the crystal is an entity a command can name (`@e[type=end_crystal]`).
         self.next_entity += 1;
@@ -4534,13 +4529,14 @@ impl Game<'_> {
             time,
             beam: None,
             invulnerable: false,
+            fire_ticks: 0,
             fall: (false, 0.0),
             motion: Vec3::ZERO,
             rotation: [0.0, 0.0],
         });
         // EndCrystalItem.useOn: ENTITY_PLACE at the block above, by the player.
         self.post_block_game_event("minecraft:entity_place", above, self.sculk_actor(), None);
-        self.world.modified.insert((above[0] >> 4, above[2] >> 4));
+        self.world.mark_dirty((above[0] >> 4, above[2] >> 4));
         if self.dimension_type().has_ender_dragon_fight {
             self.try_respawn();
         }
@@ -4557,8 +4553,11 @@ impl Game<'_> {
     pub(super) fn kill_crystal(&mut self, id: u32) {
         if let Some(i) = self.crystals.iter().position(|c| c.id == id) {
             let c = self.crystals[i].clone();
-            let respawn = self.fight.respawn.is_some() && self.is_respawn_crystal(&c);
-            self.crystal_destroyed(i, &c, None, respawn);
+            let has_fight = self.dimension_type().has_ender_dragon_fight;
+            let respawn = has_fight && self.fight.respawn.is_some() && self.is_respawn_crystal(&c);
+            if has_fight {
+                self.crystal_destroyed(i, &c, None, respawn);
+            }
             self.crystals.retain(|crystal| crystal.id != id);
             self.entity_killed_event([c.position.x, c.position.y, c.position.z], false);
         }
@@ -4594,10 +4593,10 @@ impl Game<'_> {
             })
     }
     /// `EnderDragonFight.tryRespawn`: a crystal on each side of the portal.
-    fn try_respawn(&mut self) {
+    pub(super) fn try_respawn(&mut self) -> bool {
         self.load_fight();
         if !self.fight.killed || self.fight.respawn.is_some() {
-            return;
+            return false;
         }
         let origin = match self.fight.exit_portal {
             Some(o) => o,
@@ -4605,7 +4604,7 @@ impl Game<'_> {
                 let _ = self.activate_exit_portal();
                 match self.fight.exit_portal {
                     Some(o) => o,
-                    None => return,
+                    None => return false,
                 }
             }
         };
@@ -4629,7 +4628,7 @@ impl Game<'_> {
                 .map(|c| c.id)
                 .collect();
             if hits.is_empty() {
-                return;
+                return false;
             }
             found.extend(hits);
         }
@@ -4652,6 +4651,8 @@ impl Game<'_> {
             .map(|id| RespawnCrystal::Uuid(self.uuid_for(id)))
             .collect();
         self.fight.dirty = true;
+        self.fire_dragon_respawn_stage_hook(mod_api::DragonRespawnStage::Start);
+        true
     }
     fn block_name_at(&self, p: [i32; 3]) -> std::sync::Arc<str> {
         self.res
@@ -4691,6 +4692,9 @@ impl Game<'_> {
     fn set_respawn(&mut self, stage: Option<Respawn>) {
         self.fight.respawn = stage.map(|s| (s, 0));
         self.fight.dirty = true;
+        if let Some(stage) = stage {
+            self.fire_dragon_respawn_stage_hook(stage.to_mod_api());
+        }
     }
     /// `EnderDragonFight.tick` with a respawn in progress.
     fn tick_respawn(&mut self) {
@@ -4821,8 +4825,7 @@ impl Game<'_> {
         let at = Vec3::new(f64::from(cx) + 0.5, f64::from(h + 1), f64::from(cz) + 0.5);
         self.crystals
             .retain(|c| c.position.distance_squared(at) > 0.01);
-        let drawn = self.world.random.next_int_bound(100_000).unwrap_or(0);
-        let time = Crystal::start_time(at, drawn, self.clock.still());
+        let time = Crystal::initial_time(at, self.clock.still());
         self.crystals.push(Crystal {
             beam: Some([0, 128, 0]),
             invulnerable: true,
@@ -4830,7 +4833,7 @@ impl Game<'_> {
         });
         let _ = self.set_state_named([cx, h, cz], "minecraft:bedrock", &[]);
         let _ = self.set_state_named([cx, h + 1, cz], "minecraft:fire", &[]);
-        self.world.modified.insert((cx >> 4, cz >> 4));
+        self.world.mark_dirty((cx >> 4, cz >> 4));
     }
     /// Iron bars connected north, south, west and east.
     fn set_bars(&mut self, pos: [i32; 3], sides: [bool; 4]) {
@@ -4851,7 +4854,7 @@ impl Game<'_> {
         }
     }
     /// `resetSpikeCrystals`: spike crystals lose their beams and protection.
-    fn reset_spike_crystals(&mut self) {
+    pub(super) fn reset_spike_crystals(&mut self) {
         let spikes = horizon_world::worldgen::end_spike::spikes_for_seed(self.level.seed);
         for c in &mut self.crystals {
             let on_spike = spikes.iter().any(|s| {
@@ -4948,7 +4951,7 @@ impl Game<'_> {
                 .position(|c| r.is(c, self.persist.uuids.get(&c.id).copied()))
             {
                 let c = self.crystals.remove(i);
-                self.world.modified.insert((
+                self.world.mark_dirty((
                     c.position.x.floor() as i32 >> 4,
                     c.position.z.floor() as i32 >> 4,
                 ));
@@ -4991,6 +4994,7 @@ impl Game<'_> {
         }
         self.fight.dirty = true;
         self.count_crystals();
+        self.fire_dragon_respawn_stage_hook(mod_api::DragonRespawnStage::End);
     }
     /// `EnderDragonFight.abortRespawnSequence`. Only spike crystals are reset
     /// (`resetSpikeCrystals`): the portal crystals still alive keep the beam
@@ -5079,20 +5083,15 @@ impl Game<'_> {
             }
             SpawnSite::Plain | SpawnSite::Raw => Finalized::Done,
         };
-        match finalized {
+        let left_handed = match finalized {
             Finalized::Cancelled => return None,
-            Finalized::Skipped => {}
-            Finalized::Done => {
-                // Mob.finalizeSpawn (EnderDragon keeps it): the follow range's
-                // `random.triangle(0, 0.11485)`, then `setLeftHanded(nextFloat() < 0.05)`, from the
-                // level's random. Neither changes how the dragon flies.
-                let _ = self.world.random.triangle(0.0, 0.114_850_000_000_000_01);
-                let _ = self.world.random.next_float();
-            }
-        }
+            Finalized::Skipped => false,
+            Finalized::Done => Dragon::finalize_spawn_left_handed(&mut self.world.random),
+        };
         // The dragon's own random (`Entity.random`), not the level's.
         let seed = random_source::unique_seed();
         let mut dragon = Dragon::new(position, yaw, seed);
+        dragon.left_handed = left_handed;
         dragon.join = horizon_client::join_seq::JoinSeq::next();
         dragon.id = self.next_entity + 1;
         self.next_entity += 9;
@@ -5134,18 +5133,8 @@ impl Game<'_> {
     /// LivingEntity.DATA_HEALTH_ID and EnderDragon.DATA_PHASE
     /// (`onSyncedDataUpdated` sets the phase).
     pub(super) fn remote_dragon_data(&mut self, id: i32, values: &[(u8, i32, Value)]) {
-        let Some(d) = self.remote_dragon_mut(id) else {
-            return;
-        };
-        for (index, _, value) in values {
-            match (index, value) {
-                (4, Value::Bool(silent)) => d.silent = *silent,
-                (9, Value::Float(health)) => d.health = *health,
-                (16, Value::Int(phase)) => d.set_phase(Phase::from_id(*phase)),
-                // Mob.DATA_MOB_FLAGS_ID: isNoAi.
-                (15, Value::Byte(flags)) => d.no_ai = flags & 1 != 0,
-                _ => {}
-            }
+        if let Some(d) = self.remote_dragon_mut(id) {
+            d.apply_remote_data(values);
         }
     }
     /// `handleSetEntityMotion`: the velocity its wings flap by.
@@ -5432,6 +5421,9 @@ mod tests;
 #[cfg(test)]
 #[path = "dragon/egg_tests.rs"]
 mod egg_tests;
+#[cfg(test)]
+#[path = "dragon/fight_hooks_tests.rs"]
+mod fight_hooks_tests;
 
 #[cfg(test)]
 #[path = "dragon/gateway_tests.rs"]
@@ -5456,6 +5448,9 @@ mod dragon_fireball_spawn_tests {
 #[cfg(test)]
 #[path = "dragon/flap_event_tests.rs"]
 mod flap_event_tests;
+#[cfg(test)]
+#[path = "dragon/left_handed_tests.rs"]
+mod left_handed_tests;
 #[cfg(test)]
 #[path = "dragon/wing_push_tests.rs"]
 mod wing_push_tests;
