@@ -189,7 +189,9 @@ impl Game<'_> {
         // them by node.
         let registered = owned_usages(registered, &owners, &taken, |c| &c.usage);
         let with_nodes = owned_usages(with_nodes, &node_owners, &taken, |c| &c.command.usage);
-        let (registered, with_nodes, asked) = expand_aliases(registered, with_nodes);
+        let (registered, with_nodes, asked) = expand_aliases(registered, with_nodes, |name| {
+            !taken.contains_key(name) && is_vanilla(name)
+        });
         let (usages, mut gate, gate_problems) =
             permission_gate::split_usages(&registered, &with_nodes, policy, &arguments);
         for p in gate_problems {
@@ -314,10 +316,12 @@ fn root_of(usage: &str) -> &str {
 /// the alias as after the root, and the alias to root pairs asked for. An alias named by any
 /// usage of a root counts for the whole root: every usage of the root gets a copy. The first root
 /// to claim a word wins: an alias another command's root or an earlier alias already uses is left
-/// out and logged. The tree then drops one vanilla has.
+/// out and logged, and so is an alias of a root the tree refuses as vanilla's (`vanilla_root`),
+/// so no copy outlives its root. The tree then drops an alias vanilla has.
 fn expand_aliases(
     usages: Vec<mod_api::Command>,
     with_nodes: Vec<mod_api::NodeCommand>,
+    vanilla_root: impl Fn(&str) -> bool,
 ) -> (
     Vec<mod_api::Command>,
     Vec<mod_api::NodeCommand>,
@@ -344,6 +348,12 @@ fn expand_aliases(
             if alias.is_empty() || alias.contains(char::is_whitespace) {
                 log::warn!(
                     "Horizon: a native mod's alias was left out: `{alias}` for `{root}` is not one word"
+                );
+                continue;
+            }
+            if vanilla_root(root) {
+                log::warn!(
+                    "Horizon: a native mod's alias was left out: `{alias}` for `{root}`, which is vanilla's"
                 );
                 continue;
             }
@@ -764,7 +774,7 @@ mod tests {
         let node = mod_api::PermissionNode::new("tool.use", mod_api::PermissionValueType::Boolean);
         let plain = vec![mod_api::Command::new("tool list").alias("t")];
         let gated = vec![mod_api::Command::new("tool <x:word>").with_node(&node)];
-        let (expanded, expanded_nodes, asked) = expand_aliases(plain, gated);
+        let (expanded, expanded_nodes, asked) = expand_aliases(plain, gated, |_| false);
         let words: Vec<&str> = expanded.iter().map(|u| u.usage.as_str()).collect();
         assert_eq!(words, ["tool list", "t list"]);
         let gated_words: Vec<&str> = expanded_nodes
@@ -777,6 +787,18 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_of_a_vanilla_root_gets_no_copy() {
+        let usages = vec![
+            mod_api::Command::new("give <p:word>").alias("gift"),
+            mod_api::Command::new("tool").alias("t"),
+        ];
+        let (expanded, _, asked) = expand_aliases(usages, Vec::new(), |name| name == "give");
+        let words: Vec<&str> = expanded.iter().map(|u| u.usage.as_str()).collect();
+        assert_eq!(words, ["give <p:word>", "tool", "t"]);
+        assert_eq!(asked, [("t".to_owned(), "tool".to_owned())]);
+    }
+
+    #[test]
     fn an_alias_is_a_usage_of_its_own_and_resolves_to_its_root() {
         let usages = vec![
             mod_api::Command::new("tool <x:word>").alias("t"),
@@ -784,7 +806,7 @@ mod tests {
             mod_api::Command::new("other").alias("tool").alias("o"),
             mod_api::Command::new("third").alias("o"),
         ];
-        let (expanded, _, asked) = expand_aliases(usages, Vec::new());
+        let (expanded, _, asked) = expand_aliases(usages, Vec::new(), |_| false);
         let words: Vec<&str> = expanded.iter().map(|u| u.usage.as_str()).collect();
         assert_eq!(
             words,
@@ -828,7 +850,7 @@ mod tests {
             mod_api::Command::op("tool reload", 2),
             mod_api::Command::new("other"),
         ];
-        let (expanded, _, asked) = expand_aliases(usages, Vec::new());
+        let (expanded, _, asked) = expand_aliases(usages, Vec::new(), |_| false);
         let words: Vec<&str> = expanded.iter().map(|u| u.usage.as_str()).collect();
         assert_eq!(
             words,
@@ -846,7 +868,7 @@ mod tests {
                 .alias(""),
             mod_api::Command::new("other").alias("o"),
         ];
-        let (expanded, _, asked) = expand_aliases(usages, Vec::new());
+        let (expanded, _, asked) = expand_aliases(usages, Vec::new(), |_| false);
         let words: Vec<&str> = expanded.iter().map(|u| u.usage.as_str()).collect();
         assert_eq!(words, ["tool", "other", "o"]);
         assert_eq!(asked, [("o".to_owned(), "other".to_owned())]);

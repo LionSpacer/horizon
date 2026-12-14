@@ -238,8 +238,8 @@ pub trait Commands {
     }
     /// Side: server.
     /// `run_command_with_output` for the commands only the dedicated server's console has
-    /// (`restart`, `say`, `ban-ip`, `pardon-ip`, a single-name `kick`, the tempban and mute
-    /// commands; `stop`, `op`, `whitelist`, `ban`, `save-all` and the rest are the game's own
+    /// (`restart`, `say`, `ban-ip`, `pardon-ip`, a single-name `kick`; `stop`, `op`,
+    /// `whitelist`, `ban`, `save-all` and the rest are the game's own
     /// and `run_command_with_output` runs them): the line (one leading
     /// slash dropped) is run as the console runs it, with what it answered as `feedback`
     /// (Paper's `Bukkit.dispatchCommand(Bukkit.getConsoleSender(), line)`). Any other line is

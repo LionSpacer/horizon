@@ -2926,7 +2926,9 @@ impl Game<'_> {
         dispatch: bool,
     ) -> bool {
         let line = line.strip_prefix('/').unwrap_or(line);
-        if !self.console_line_allowed(line) {
+        // Only typed console and RCON input is heard (`ServerCommandEvent`); a mod's own
+        // `run_console_command` is not, as Paper's `dispatchCommand` is not.
+        if dispatch && !self.console_line_allowed(line) {
             // A mod refused the line: it counts as taken, so nothing else runs it.
             return true;
         }
@@ -3191,6 +3193,8 @@ impl Game<'_> {
         }
         let lists = self.server_lists.clone()?;
         let outer = self.console_broadcast.replace(false);
+        // A mod's line runs as the console's even inside an RCON line's handler.
+        let outer_rcon = std::mem::replace(&mut self.rcon_source, false);
         // A captured mod command may have feedback pending in the chat capture: the built-in
         // runs with its own, and the outer one is put back after it, a panic included.
         let outer_chat = self.chat_capture.take();
@@ -3199,6 +3203,7 @@ impl Game<'_> {
             capture_log(|| taken = self.console_builtin(None, &lists, line, false))
         }));
         self.console_broadcast = outer;
+        self.rcon_source = outer_rcon;
         self.chat_capture = outer_chat;
         let lines = match ran {
             Ok(lines) => lines,
