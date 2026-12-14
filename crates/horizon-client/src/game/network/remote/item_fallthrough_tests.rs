@@ -332,9 +332,7 @@ fn a_guests_use_item_packet_is_heard_before_the_item_is_used() {
             });
             use_item(game, 1, 2);
             assert!(
-                game.lan.as_ref().unwrap().hub.guests[0]
-                    .offhand
-                    .is_none(),
+                game.lan.as_ref().unwrap().hub.guests[0].offhand.is_none(),
                 "the throw took the snowball after the hook heard it"
             );
             assert_eq!(
