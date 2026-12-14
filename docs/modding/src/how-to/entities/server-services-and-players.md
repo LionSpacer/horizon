@@ -500,6 +500,7 @@ For mods that copy or edit a player whole (a player-data sync, `/invsee`, `/ende
 | `update_inventory_slot(host, slot, stack)` | The slot's own stack changed in place, as code edits it (an energy item charged in an armour slot): when the slot holds the same item, it takes `stack` with no equip sound and no equip game event, so a worn stack rewritten every tick is not heard each tick; attribute modifiers and the client's slot follow. Another item or an empty slot is an equip, written as `set_inventory_slot` writes it. Refuses as `set_inventory_slot` does. |
 | `ender_chest(host)` / `set_ender_chest_slot(host, slot, stack)` | The same pair for the 27 ender chest slots, 0 to 26, with `SlotOutOfRange { last: 26 }`; an open ender chest menu shows the written stack. |
 | `give_stack(host, stack)` | Gives one stack as `/give` does: matching stacks, then empty slots, and what does not fit is thrown from the player's eyes for that player alone, with no pickup delay. Refuses with `Stale`, `Client`, `Dead` or `Stack`, giving nothing. |
+| `take_inventory(host)` | Takes everything the player carries (slots 0 to 42, as `inventory_slots` lists them) out of every slot in one write and returns it, as `inventory_slots` lists it, the slots now empty: a grave collecting a keep-inventory player's items. It is the one write a dead player allows. Refuses, taking nothing, with `Stale` (no online player behind the handle) and `Client`. A player carrying nothing returns an empty list. An open transaction journals it: an abort restores the items. |
 | `swap_hands(host)` | Trades the main and off hand stacks, as the F key does for a player who is not a spectator. Returns `true` when they were swapped. The `player_swap_hands` hook is not heard for this call, and an item in use is not stopped. Refused with `false`, nothing changed, for a spectator, a client, and a stale or dead handle. |
 | `drop_selected(host, whole_stack)` | `Player.drop(true)` as the drop key does: the selected stack thrown from the eyes, one item or all of it when `whole_stack`. Returns `true` when a stack was thrown; `false` for an empty hand, a spectator, a stack a held item's part or a listener keeps, a client, and a stale or dead handle, with nothing thrown. Nothing is predicted client side, so the next inventory sync shows the removal. |
 | `persistent_data(host)` / `set_persistent_data(host, data)` | The compound mods keep on a player (NeoForge's `getPersistentData`), saved with the player under `NeoForgeData`; an empty compound removes it. It is never sent to a client and a change raises no notification. On a death respawn and on the first exit from the End only its `PlayerPersisted` sub-compound is carried over, whatever its type, and every other key is lost; dimension changes, later End exits and teleports keep all of it. Refuses with `Stale`, `Client`, `Dead` and `TooDeep` (data 512 levels deep or more in the player's file). For ports; new mods use attachments. |
@@ -511,9 +512,9 @@ Player inventory writes use vanilla numbers: 0 to 35 main (0 to 8 hotbar),
 36 to 39 armour feet to head, 40 offhand, 41 body, 42 saddle.
 `ItemPlace::PlayerSlot` uses 100 to 103 for armour and -106 for offhand.
 The inventory menu has no slot for body or saddle. The player data writes
-(`set_inventory_slot` and `update_inventory_slot`, `set_ender_chest_slot`, `give_stack`, `set_persistent_data`)
+(`set_inventory_slot` and `update_inventory_slot`, `take_inventory`, `swap_hands`, `set_ender_chest_slot`, `give_stack`, `set_persistent_data`)
 are undone by an open transaction abort; equipment effects and overflow drops
-wait for the outermost commit.
+wait for the outermost commit. `drop_selected` is not undone: the thrown item is already an entity in the world, and putting the stack back into the slot would duplicate it.
 
 ## Scoreboard teams
 

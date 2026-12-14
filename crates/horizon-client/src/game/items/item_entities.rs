@@ -1127,7 +1127,18 @@ impl Game<'_> {
         else {
             return false;
         };
-        self.player_drop(thrown).is_some()
+        // The throw can still fail after the slot is emptied (a mod vetoed `item_toss`, which
+        // `throw_from_eyes` discards, or the entity ids are used up): the stack goes back, so a
+        // `false` answer means nothing changed, as `player_drop_stack` keeps its copy for.
+        let kept = thrown.clone();
+        if self.player_drop(thrown).is_some() {
+            return true;
+        }
+        match &mut self.inventory[self.selected] {
+            Some(slot) => slot.count += kept.count,
+            slot @ None => *slot = Some(kept),
+        }
+        false
     }
 
     /// A guest's drop key. A drop the held item's Part refused sends the

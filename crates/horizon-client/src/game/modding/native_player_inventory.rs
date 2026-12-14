@@ -237,6 +237,8 @@ impl Game<'_> {
             if game.spectator() {
                 return;
             }
+            // Journaled first, as the sibling writes are: an aborted transaction puts the hands back.
+            game.journaled_actor();
             let selected = game.selected;
             let (old_main, old_off) = (game.inventory[selected].clone(), game.offhand.clone());
             std::mem::swap(&mut game.offhand, &mut game.inventory[selected]);
