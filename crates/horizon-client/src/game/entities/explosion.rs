@@ -3558,10 +3558,12 @@ mod exposure_shortcut_tests {
                     rays.to_bits(),
                     "box {min:?}..{max:?}, centre {center:?}: {fast} against the rays' {rays}"
                 );
-                match rays {
-                    r if r == 0.0 => hidden += 1,
-                    r if r == 1.0 => open += 1,
-                    _ => partial += 1,
+                if rays == 0.0 {
+                    hidden += 1;
+                } else if rays == 1.0 {
+                    open += 1;
+                } else {
+                    partial += 1;
                 }
             }
         }

@@ -382,6 +382,10 @@ mod tests {
                 set.insert(p);
             }
         }
+        for k in 0..200i32 {
+            let p = super::BlockPos::new(k % 37, (k * 7) % 5, k % 11);
+            assert_eq!(seen.contains(p), set.contains(&p), "cell {k} after build");
+        }
         assert!(seen.set.is_some(), "spilled past the short list");
     }
     use super::*;

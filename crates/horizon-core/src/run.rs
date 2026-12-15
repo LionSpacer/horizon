@@ -5,7 +5,7 @@
 //! (it derefs to `[T]`), and moves the elements before `i` when they are fewer: its storage is a `VecDeque` that
 //! is put back in one piece after any step that wrapped it round.
 use std::collections::VecDeque;
-use std::ops::{Bound, Deref, DerefMut, RangeBounds};
+use std::ops::{Deref, DerefMut, RangeBounds};
 
 /// See the module. Every method keeps the elements in order, as the `Vec` method of its name does.
 #[derive(Clone, Debug)]
@@ -74,17 +74,8 @@ impl<T> Run<T> {
     }
     /// `Vec::drain`, taken out at once: the elements of `range`, in order.
     pub fn drain(&mut self, range: impl RangeBounds<usize>) -> std::vec::IntoIter<T> {
-        let start = match range.start_bound() {
-            Bound::Included(&n) => n,
-            Bound::Excluded(&n) => n + 1,
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(&n) => n + 1,
-            Bound::Excluded(&n) => n,
-            Bound::Unbounded => self.0.len(),
-        };
-        let drained: Vec<T> = self.0.drain(start..end).collect();
+        // The range goes to the list as it is: it checks both ends (an overflowing bound panics as `Vec::drain` does).
+        let drained: Vec<T> = self.0.drain(range).collect();
         self.settle();
         drained.into_iter()
     }

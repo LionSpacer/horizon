@@ -87,6 +87,8 @@ impl JoinGrid {
         if self.all_dirty {
             return;
         }
+        // An entity put back after it left (a removal records it in `gone`) is live again: the query must not skip it.
+        self.gone.remove(&join);
         // A tick lends the same entity several times in a row: one note is enough.
         if self.dirty.last().is_some_and(|last| last.0 == join) {
             return;
