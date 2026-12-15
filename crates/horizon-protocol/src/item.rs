@@ -565,6 +565,8 @@ impl Component {
                     && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.either_holders_and_tag_resistance && !ids.quirks.components_before_1_21_2)
                 {
                     write_tag_resistance(bytes).ok()
+                } else if kind == component::INSTRUMENT {
+                    write_instrument_down(bytes)
                 } else {
                     v1_21_5::write(kind, bytes)
                 }
@@ -637,9 +639,25 @@ impl Component {
                     w.varint(level);
                 }
             }
-            Self::Enchantments(list) | Self::StewEffects(list) => {
+            Self::Enchantments(list) => {
                 w.varint(list.len() as i32);
                 for (e, level) in list {
+                    w.varint(*e);
+                    w.varint(*level);
+                }
+            }
+            Self::StewEffects(list) => {
+                // Written for an older client, an effect it lacks is left out (as mob-effect
+                // packets drop it); shared effects keep their ids.
+                let kept: Vec<&(i32, i32)> = match ids::active() {
+                    Some((ids, ids::Way::Down)) => list
+                        .iter()
+                        .filter(|(e, _)| ids.mob_effect.down(*e).is_some())
+                        .collect(),
+                    _ => list.iter().collect(),
+                };
+                w.varint(kept.len() as i32);
+                for (e, level) in kept {
                     w.varint(*e);
                     w.varint(*level);
                 }
@@ -857,6 +875,28 @@ fn write_legacy_container(bytes: &[u8]) -> Result<Vec<u8>> {
         write_slot(stack.as_ref(), &mut w);
     }
     Ok(w.data)
+}
+/// A direct instrument (holder 0) before 26.3 has no durability_damage VarInt after its range: sound,
+/// use duration, range, then the description. Written this way for 1.21.2 to 26.2 (`Way::Down`); 1.21.1
+/// and older take `v1_21_1::write_instrument`.
+fn write_instrument_down(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(ids::active(), Some((ids, ids::Way::Down)) if !ids.quirks.components_before_1_21_2)
+    {
+        return None;
+    }
+    let mut r = Reader::new(bytes);
+    if r.varint().ok()? != 0 {
+        return None;
+    }
+    skip::sound(&mut r).ok()?;
+    r.f32().ok()?;
+    r.f32().ok()?;
+    let durability = r.position();
+    r.varint().ok()?;
+    let mut w = Writer::new();
+    w.bytes(&bytes[..durability]);
+    w.bytes(r.rest());
+    Some(w.data)
 }
 
 /// A pinned damage_resistant naming a tag (a 0, then the tag) as a client before 26.1 reads it: the bare tag
@@ -1918,6 +1958,36 @@ mod tests {
     }
 
     #[test]
+    fn stew_effects_written_down_drop_the_pinned_only_effect() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_21_8.ids().unwrap();
+        let mut stack = Stack::new(1, 1);
+        stack.added.push((
+            component::SUSPICIOUS_STEW_EFFECTS,
+            Component::StewEffects(vec![(5, 100), (39, 200)]),
+        ));
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            Template::write(&stack, &mut wire);
+        }
+        let back = {
+            let _up = ids::renumbering(old, Way::Up);
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        assert_eq!(
+            back.added,
+            vec![(
+                component::SUSPICIOUS_STEW_EFFECTS,
+                Component::StewEffects(vec![(5, 100)])
+            )]
+        );
+    }
+
+    #[test]
     fn an_older_servers_exact_matchers_read_with_pinned_kinds() {
         use crate::adapter::{
             ServerVersion,
@@ -2600,6 +2670,31 @@ mod tests {
         let mut bare = vec![1, 0x82, 0x07, 1, 0, resistant_id, 17];
         bare.extend(b"minecraft:is_fire");
         assert_eq!(w.data, bare);
+    }
+
+    /// A direct instrument's durability_damage VarInt is 26.3's alone: an older side gets the bytes without it.
+    #[test]
+    fn a_direct_instrument_has_no_durability_before_26_3() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        // Holder 0, sound "minecraft:x" with no fixed range, use duration 1.0, range 16.0, durability 2
+        // (26.3 only), an empty description.
+        let sound = b"minecraft:x";
+        let mut pinned = vec![0, 0, sound.len() as u8];
+        pinned.extend_from_slice(sound);
+        let mut old = pinned.clone();
+        pinned.extend_from_slice(&[0, 0x3f, 0x80, 0, 0, 0x41, 0x80, 0, 0, 2, 8, 0, 0]);
+        old.extend_from_slice(&[0, 0x3f, 0x80, 0, 0, 0x41, 0x80, 0, 0, 8, 0, 0]);
+        let raw = Component::Raw(pinned.clone());
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V26_2.ids().unwrap(), Way::Down);
+            raw.write(component::INSTRUMENT, &mut w);
+        }
+        assert_eq!(w.data, old);
+        // The pinned side keeps its bytes.
+        let mut w = Writer::new();
+        raw.write(component::INSTRUMENT, &mut w);
+        assert_eq!(w.data, pinned);
     }
 
     /// Until 26.1 provides_banner_patterns is a bare TagKey, not a HolderSet with a 0 in front: a 1.21.5
