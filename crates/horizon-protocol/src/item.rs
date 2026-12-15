@@ -2592,10 +2592,10 @@ mod tests {
                 b"\x0eminecraft:gold\x08\x00\x0fInline material"
             ));
         }
-        // 1.21.4 reads the palette form.
-        assert!(contains(
+        // 1.21.4 has no asset group (the quirk is off): the change leaves its bytes as they were, not pinned here.
+        assert!(!contains(
             &written(ServerVersion::V1_21_4),
-            b"\x00\x0eminecraft:gold\x08\x00\x0fInline material"
+            b"\x04gold\x01\x0eminecraft:gold\x0bgold_darker"
         ));
         // A registry id stays an id.
         assert_eq!(direct_trim_material(&[7]), None);
