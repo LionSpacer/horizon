@@ -1469,15 +1469,18 @@ pub fn upgrade_advancements_json(text: &str) -> Option<String> {
 /// entity chunk and POI chunk, saved data, player, advancements and
 /// statistics file. Run after [`fix_world_files`].
 pub fn upgrade_world_data(base: &Path) -> io::Result<()> {
-    upgrade_world_data_with(base, &UpgradeProgress::new(), false)
+    upgrade_world_data_with(base, &UpgradeProgress::new(), false, true)
 }
 
 /// [`upgrade_world_data`] reporting to `progress` (type `Regions`, one
-/// operation per file) and stopping on its cancel when `cancelable`.
+/// operation per file) and stopping on its cancel when `cancelable`. Without
+/// `regions` the region, entity and POI files are left as they are: their
+/// records are upgraded as they are read.
 pub fn upgrade_world_data_with(
     base: &Path,
     progress: &UpgradeProgress,
     cancelable: bool,
+    regions: bool,
 ) -> io::Result<()> {
     let generators = generators(base)?;
     let dimensions: Vec<(String, PathBuf)> = subdirectories(&base.join("dimensions"))
@@ -1501,7 +1504,7 @@ pub fn upgrade_world_data_with(
     let mut total = players.len() + advancements.len() + stats.len();
     total += saved_data_files(&base.join("data"))?.len();
     for (_, dim) in &dimensions {
-        for folder in ["region", "entities", "poi"] {
+        for folder in ["region", "entities", "poi"].into_iter().filter(|_| regions) {
             total += files_with_suffix(&dim.join(folder), ".mca").len();
         }
         total += saved_data_files(&dim.join("data"))?.len();
@@ -1516,15 +1519,17 @@ pub fn upgrade_world_data_with(
             .iter()
             .find(|(d, _)| d == id)
             .map(|(_, g)| g.clone());
-        upgrade_regions(&dim.join("region"), &run, Some(CURRENT), |tag| {
-            super::update_chunk(tag, id, generator.as_deref())
-        })?;
-        upgrade_regions(&dim.join("entities"), &run, Some(CURRENT), |tag| {
-            super::update_region_tag(Ty::EntityChunk, tag)
-        })?;
-        upgrade_regions(&dim.join("poi"), &run, Some(CURRENT), |tag| {
-            super::update_region_tag(Ty::PoiChunk, tag)
-        })?;
+        if regions {
+            upgrade_regions(&dim.join("region"), &run, Some(CURRENT), |tag| {
+                super::update_chunk(tag, id, generator.as_deref())
+            })?;
+            upgrade_regions(&dim.join("entities"), &run, Some(CURRENT), |tag| {
+                super::update_region_tag(Ty::EntityChunk, tag)
+            })?;
+            upgrade_regions(&dim.join("poi"), &run, Some(CURRENT), |tag| {
+                super::update_region_tag(Ty::PoiChunk, tag)
+            })?;
+        }
         upgrade_saved_data(&dim.join("data"), &run)?;
     }
     upgrade_saved_data(&base.join("data"), &run)?;
@@ -1639,7 +1644,12 @@ pub fn upgrade_world(base: &Path) -> io::Result<i32> {
 /// cancel (`FileFixerProgressScreen`'s button).
 pub fn upgrade_world_with(base: &Path, progress: &UpgradeProgress) -> io::Result<i32> {
     let (version, pending) = fix_world_files_deferred(base, progress)?;
-    upgrade_world_data_with(base, progress, !progress.is_file_fixing())?;
+    // A level.dat already at the current version came here for its non-region files alone
+    // (`data_files_need_upgrade`): its region records are upgraded as they are read, as that check
+    // says, and are not all read and written again (a big world's every region file, and a chunk past
+    // the saved-data read limit stopped the world from opening).
+    let regions = version < CURRENT;
+    upgrade_world_data_with(base, progress, !progress.is_file_fixing(), regions)?;
     // Stamp the current DataVersion only once everything converted, so a failed
     // upgrade is retried on the next open.
     if let Some(data) = pending {
