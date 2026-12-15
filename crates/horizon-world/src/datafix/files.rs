@@ -1504,7 +1504,10 @@ pub fn upgrade_world_data_with(
     let mut total = players.len() + advancements.len() + stats.len();
     total += saved_data_files(&base.join("data"))?.len();
     for (_, dim) in &dimensions {
-        for folder in ["region", "entities", "poi"].into_iter().filter(|_| regions) {
+        for folder in ["region", "entities", "poi"]
+            .into_iter()
+            .filter(|_| regions)
+        {
             total += files_with_suffix(&dim.join(folder), ".mca").len();
         }
         total += saved_data_files(&dim.join("data"))?.len();
@@ -1824,6 +1827,33 @@ mod upgrade_tests {
         fs::remove_file(region.join("broken.mca")).unwrap();
         assert_eq!(upgrade_world(&base).unwrap(), old);
         assert_eq!(level_version(&base), CURRENT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A level.dat already at the current version, with an older player file, is upgraded for its non-region
+    /// files alone (`data_files_need_upgrade`): the region files are not read and written again, so one that
+    /// cannot be opened does not stop the world from opening.
+    #[test]
+    fn a_current_level_dat_upgrades_its_non_region_files_only() {
+        let base =
+            std::env::temp_dir().join(format!("horizon-current-level-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let level = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(CURRENT))]))]);
+        write_dat(&base.join("level.dat"), &level).unwrap();
+        write_dat(
+            &base.join("players/data/a.dat"),
+            &Tag::compound([("DataVersion", Tag::Int(4899))]),
+        )
+        .unwrap();
+        let region = base.join("dimensions/minecraft/overworld/region");
+        fs::create_dir_all(&region).unwrap();
+        // Not a valid region file: opening it would fail the upgrade (see `failed_upgrade_keeps_old_data_version`).
+        fs::write(region.join("broken.mca"), b"x").unwrap();
+        assert!(data_files_need_upgrade(&base));
+
+        upgrade_world_with(&base, &UpgradeProgress::new()).unwrap();
+        assert_eq!(fs::read(region.join("broken.mca")).unwrap(), b"x");
+        assert!(!data_files_need_upgrade(&base));
         let _ = fs::remove_dir_all(&base);
     }
 
