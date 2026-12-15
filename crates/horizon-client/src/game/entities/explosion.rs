@@ -3494,7 +3494,6 @@ mod explosion_part_tests;
 #[cfg(test)]
 mod exposure_shortcut_tests {
     use super::super::game_tests::tests::server_game;
-    use horizon_core::position::BlockPos;
 
     /// A box's exposure by the blast's collider table and the cell walk is, bit for bit, the exposure by
     /// `clip_world`'s rays: among full blocks, partial shapes (slabs, fences, panes), blocks without a collision
@@ -3507,10 +3506,15 @@ mod exposure_shortcut_tests {
         let mut game = server_game(&mut resources);
         game.build_registries();
         game.set_allow_commands(true);
-        for (x, z) in [(0, 0), (16, 0), (0, 16), (16, 16)] {
-            game.block_ticks
-                .add_empty_chunk(BlockPos::new(x, 0, z).chunk())
-                .unwrap();
+        // The four chunks the setup fills into: in the world, as an opened one has them, and in the block ticks.
+        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            game.world.chunks.insert(
+                (x, z),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(x, z)),
+            );
+            let _ = game
+                .block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(x, z));
         }
         for command in [
             "fill 4 200 4 27 200 27 stone",
