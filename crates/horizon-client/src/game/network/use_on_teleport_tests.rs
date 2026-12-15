@@ -5,6 +5,7 @@ use crate::game::lan_mobs::view_tests::game_of;
 use crate::game::*;
 
 #[test]
+#[ignore = "daily"]
 fn a_block_is_not_placed_while_a_teleport_waits_for_its_acceptance() {
     let mut resources = None;
     let (mut game, _received) = game_of(&mut resources, &[(2, "Placer", 4.5)]);
@@ -13,7 +14,8 @@ fn a_block_is_not_placed_while_a_teleport_waits_for_its_acceptance() {
         let host = game.lan.as_mut().unwrap();
         host.hub.update_guest(2, |g| {
             let selected = g.selected;
-            g.inventory[selected] = Some(horizon_client::items::ItemStack::new("minecraft:stone", 4));
+            g.inventory[selected] =
+                Some(horizon_client::items::ItemStack::new("minecraft:stone", 4));
         });
         host.hub.guests.iter().position(|g| g.conn == 2).unwrap()
     };
@@ -32,8 +34,16 @@ fn a_block_is_not_placed_while_a_teleport_waits_for_its_acceptance() {
     };
     await_teleport(&mut game, true);
     let _ = game.guest_use_item_on(2, gi, hit, Hand::Main);
-    assert_eq!(game.world.block(5, 100, 8), air, "placed while a teleport waited for its acceptance");
+    assert_eq!(
+        game.world.block(5, 100, 8),
+        air,
+        "placed while a teleport waited for its acceptance"
+    );
     await_teleport(&mut game, false);
     let _ = game.guest_use_item_on(2, gi, hit, Hand::Main);
-    assert_ne!(game.world.block(5, 100, 8), air, "not placed once the teleport was accepted");
+    assert_ne!(
+        game.world.block(5, 100, 8),
+        air,
+        "not placed once the teleport was accepted"
+    );
 }
