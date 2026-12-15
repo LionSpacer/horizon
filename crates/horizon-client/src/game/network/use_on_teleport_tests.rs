@@ -39,7 +39,21 @@ fn a_block_is_not_placed_while_a_teleport_waits_for_its_acceptance() {
         air,
         "placed while a teleport waited for its acceptance"
     );
+    // The acceptance behind the use in the same batch has cleared the state by the time the game handles the use: the
+    // answer taken when the packet was read still refuses it.
     await_teleport(&mut game, false);
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .guests
+        .update(gi, |g| g.use_on_waiting = Some(true));
+    let _ = game.guest_use_item_on(2, gi, hit, Hand::Main);
+    assert_eq!(
+        game.world.block(5, 100, 8),
+        air,
+        "placed although the use was read before the acceptance"
+    );
     let _ = game.guest_use_item_on(2, gi, hit, Hand::Main);
     assert_ne!(
         game.world.block(5, 100, 8),

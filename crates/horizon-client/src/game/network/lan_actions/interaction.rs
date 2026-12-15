@@ -982,9 +982,15 @@ impl Game<'_> {
             }
             return Ok(false);
         }
-        let (spectator, awaiting) = self.lan.as_ref().map_or((false, false), |host| {
-            let g = &host.hub.guests[gi];
-            (g.spectator(), g.awaiting_teleport.is_some())
+        let (spectator, awaiting) = self.lan.as_mut().map_or((false, false), |host| {
+            host.hub.guests.update(gi, |g| {
+                // The state when the packet was read, when it came as one (`use_on_waits`).
+                let awaiting = g
+                    .use_on_waiting
+                    .take()
+                    .unwrap_or(g.awaiting_teleport.is_some());
+                (g.spectator(), awaiting)
+            })
         });
         let face = hit.face;
         // handleUseItemOn: above or below the world nothing is used and
