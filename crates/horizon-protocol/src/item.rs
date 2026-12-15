@@ -286,6 +286,18 @@ impl SkinPatch {
         }
     }
 }
+/// A text component written as-is, except for a client older than 1.21.5, whose click and
+/// hover event spelling is 1.21.4's (`component_down`).
+fn write_text_down(t: &Tag, w: &mut Writer) {
+    if ids::quirks_written().components_before_1_21_5 {
+        let mut t = t.clone();
+        crate::adapter::client_session::text_down::component_down(&mut t);
+        w.nbt(&t);
+    } else {
+        w.nbt(t);
+    }
+}
+
 impl Component {
     pub(crate) fn read(kind: i32, r: &mut Reader) -> Result<Self> {
         if kind == component::CONTAINER && ids::quirks().count_first_templates {
@@ -583,6 +595,10 @@ impl Component {
                     // this one strips it (before 1.21.9) or renumbers it (from 1.21.9).
                     let converted = v1_21_5::write(kind, bytes).unwrap_or_else(|| bytes.to_vec());
                     typed_entity_data_down(kind, &converted)
+                } else if kind == component::DAMAGE_RESISTANT
+                    && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.either_holders_and_tag_resistance && !ids.quirks.components_before_1_21_2)
+                {
+                    write_tag_resistance(bytes).ok()
                 } else if kind == component::INSTRUMENT {
                     write_instrument_down(bytes)
                 } else {
@@ -631,11 +647,12 @@ impl Component {
             Self::Int(v) => w.varint(*v),
             Self::Unit => {}
             Self::Bool(v) => w.bool(*v),
-            Self::Text(t) | Self::Nbt(t) => w.nbt(t),
+            Self::Text(t) => write_text_down(t, w),
+            Self::Nbt(t) => w.nbt(t),
             Self::Ident(s) => w.string(s),
             Self::Lore(lines) => {
                 w.varint(lines.len() as i32);
-                lines.iter().for_each(|l| w.nbt(l));
+                lines.iter().for_each(|l| write_text_down(l, w));
             }
             Self::Enchantments(list)
                 if ids::synced_set()
@@ -805,11 +822,11 @@ impl Component {
                 w.varint(b.generation);
                 w.varint(b.pages.len() as i32);
                 for (i, page) in b.pages.iter().enumerate() {
-                    w.nbt(page);
+                    write_text_down(page, w);
                     match b.pages_filtered.get(i).and_then(Option::as_ref) {
                         Some(f) => {
                             w.bool(true);
-                            w.nbt(f);
+                            write_text_down(f, w);
                         }
                         None => w.bool(false),
                     }
@@ -1009,6 +1026,22 @@ fn write_instrument_down(bytes: &[u8]) -> Option<Vec<u8>> {
     w.bytes(&bytes[..durability]);
     w.bytes(r.rest());
     Some(w.data)
+}
+
+/// A pinned damage_resistant naming a tag (a 0, then the tag) as a client before 26.1 reads it: the bare tag
+/// (TagKey.streamCodec). Any other holder set is refused and kept as it is.
+fn write_tag_resistance(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(bytes);
+    if r.varint()? != 0 {
+        return Err(crate::Error::new("damage resistance is not a tag"));
+    }
+    let tag = r.string(32767)?;
+    if r.remaining() != 0 {
+        return Err(crate::Error::new("damage resistance has trailing bytes"));
+    }
+    let mut w = Writer::new();
+    w.string(&tag);
+    Ok(w.data)
 }
 
 /// A component patch as `DelimitedSlot` writes it (both counts, then each
@@ -1980,6 +2013,55 @@ mod tests {
         assert_eq!(HashedSlot::read(&mut Reader::new(&w.data)).unwrap(), hashed);
     }
 
+    /// A stack's text (custom name, lore, written-book pages) takes the <=1.21.4 event
+    /// spelling when written down, and keeps the pinned spelling for a pinned client.
+    #[test]
+    fn item_text_takes_the_older_event_spelling_when_written_down() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let click = Tag::compound([
+            ("text", Tag::String("x".into())),
+            (
+                "click_event",
+                Tag::compound([
+                    ("action", Tag::String("run_command".into())),
+                    ("command", Tag::String("/say hi".into())),
+                ]),
+            ),
+        ]);
+        let mut stack = Stack::new(1, 1);
+        stack.added = vec![
+            (component::CUSTOM_NAME, Component::Text(click.clone())),
+            (component::LORE, Component::Lore(vec![click.clone()])),
+            (
+                component::WRITTEN_BOOK_CONTENT,
+                Component::WrittenBook(WrittenBook {
+                    title: "t".into(),
+                    title_filtered: None,
+                    author: "a".into(),
+                    generation: 0,
+                    pages: vec![click],
+                    pages_filtered: vec![None],
+                    resolved: true,
+                }),
+            ),
+        ];
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+            Template::write(&stack, &mut wire);
+        }
+        let written = String::from_utf8_lossy(&wire.data);
+        assert!(written.contains("clickEvent"), "{written}");
+        assert!(!written.contains("click_event"), "{written}");
+        let mut pinned = Writer::new();
+        Template::write(&stack, &mut pinned);
+        let written = String::from_utf8_lossy(&pinned.data);
+        assert!(written.contains("click_event"), "{written}");
+    }
+
     #[test]
     fn an_older_servers_repairable_items_take_pinned_ids_and_back() {
         use crate::adapter::{
@@ -2847,6 +2929,24 @@ mod tests {
             Ok(Component::Raw(b)) if b == [0x21, 0x0a, 0]
         ));
         assert!(read(ServerVersion::V1_21_8, component::ENTITY_DATA, &[0x0a, 0]).is_err());
+    }
+
+    /// The pinned damage_resistant is a holder set: a 0, then the tag. A 1.21.11 client reads the bare tag.
+    #[test]
+    fn damage_resistant_tags_are_bare_for_1_21_11() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let _down = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Down);
+        let mut pinned: Vec<u8> = vec![0, 17];
+        pinned.extend(b"minecraft:is_fire");
+        // Pinned 1012 is diamond (898 = 0x82 0x07) in 1.21.11.
+        let mut diamond = Stack::new(1012, 1);
+        diamond.added = vec![(component::DAMAGE_RESISTANT, Component::Raw(pinned))];
+        let mut w = Writer::new();
+        Slot::write(&Some(diamond), &mut w);
+        let resistant_id = ids::component(component::DAMAGE_RESISTANT) as u8;
+        let mut bare = vec![1, 0x82, 0x07, 1, 0, resistant_id, 17];
+        bare.extend(b"minecraft:is_fire");
+        assert_eq!(w.data, bare);
     }
 
     /// A direct instrument's durability_damage VarInt is 26.3's alone: an older side gets the bytes without it.
