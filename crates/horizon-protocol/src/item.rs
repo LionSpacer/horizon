@@ -561,6 +561,8 @@ impl Component {
                     && matches!(ids::active(),Some((ids,ids::Way::Down)) if ids.quirks.count_first_templates)
                 {
                     write_legacy_container(bytes).ok()
+                } else if kind == component::INSTRUMENT {
+                    write_instrument_down(bytes)
                 } else {
                     v1_21_5::write(kind, bytes)
                 }
@@ -633,9 +635,25 @@ impl Component {
                     w.varint(level);
                 }
             }
-            Self::Enchantments(list) | Self::StewEffects(list) => {
+            Self::Enchantments(list) => {
                 w.varint(list.len() as i32);
                 for (e, level) in list {
+                    w.varint(*e);
+                    w.varint(*level);
+                }
+            }
+            Self::StewEffects(list) => {
+                // Written for an older client, an effect it lacks is left out (as mob-effect
+                // packets drop it); shared effects keep their ids.
+                let kept: Vec<&(i32, i32)> = match ids::active() {
+                    Some((ids, ids::Way::Down)) => list
+                        .iter()
+                        .filter(|(e, _)| ids.mob_effect.down(*e).is_some())
+                        .collect(),
+                    _ => list.iter().collect(),
+                };
+                w.varint(kept.len() as i32);
+                for (e, level) in kept {
                     w.varint(*e);
                     w.varint(*level);
                 }
@@ -854,6 +872,28 @@ fn write_legacy_container(bytes: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(w.data)
 }
+/// A direct instrument (holder 0) before 26.3 has no durability_damage VarInt after its range: sound,
+/// use duration, range, then the description. Written this way for 1.21.2 to 26.2 (`Way::Down`); 1.21.1
+/// and older take `v1_21_1::write_instrument`.
+fn write_instrument_down(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(ids::active(), Some((ids, ids::Way::Down)) if !ids.quirks.components_before_1_21_2)
+    {
+        return None;
+    }
+    let mut r = Reader::new(bytes);
+    if r.varint().ok()? != 0 {
+        return None;
+    }
+    skip::sound(&mut r).ok()?;
+    r.f32().ok()?;
+    r.f32().ok()?;
+    let durability = r.position();
+    r.varint().ok()?;
+    let mut w = Writer::new();
+    w.bytes(&bytes[..durability]);
+    w.bytes(r.rest());
+    Some(w.data)
+}
 
 /// A component patch as `DelimitedSlot` writes it (both counts, then each
 /// value behind its length), kept from a stack that was read so one nobody
@@ -962,8 +1002,9 @@ fn older_layout(kind: i32, r: &mut Reader) -> Result<Older> {
                 Older::Dropped
             }
         }
-        // TagKey.streamCodec: the tag's id. A HolderSet names a tag behind a 0.
-        DAMAGE_RESISTANT if quirks.either_holders_and_tag_resistance => {
+        // TagKey.streamCodec: the tag's id. A HolderSet names a tag behind a 0. provides_banner_patterns
+        // is a bare tag too until 26.1 (1.21.5 to 1.21.11 clients).
+        DAMAGE_RESISTANT | PROVIDES_BANNER_PATTERNS if quirks.either_holders_and_tag_resistance => {
             let tag = r.string(32767)?;
             let mut w = Writer::new();
             w.varint(0);
@@ -1174,6 +1215,8 @@ pub(crate) fn write_value(kind: i32, c: &Component, w: &mut Writer) {
         POT_DECORATIONS | USE_REMAINDER | SULFUR_CUBE_CONTENT => true,
         // Before 26.1 these hold ItemStacks, written by another codec.
         CONTAINER => !quirks.stacks_in_components,
+        // Before 26.1 a bare tag (see older_layout), without the HolderSet's 0.
+        PROVIDES_BANNER_PATTERNS => quirks.either_holders_and_tag_resistance,
         _ => false,
     };
     // These are EitherHolders until 26.1 (the codecs go through EitherHolder.streamCodec in the 1.21.4, 1.21.5,
@@ -1268,6 +1311,13 @@ fn value_down(kind: i32, quirks: ids::Quirks, pinned: &[u8]) -> Result<Vec<u8>> 
                     Template::write(s, &mut w);
                 }
             }
+        }
+        // Only held (see write_value) before 26.1: the tag's id, without the HolderSet's 0 in front.
+        PROVIDES_BANNER_PATTERNS => {
+            if r.varint()? != 0 {
+                return Err(crate::Error::new("provides_banner_patterns is not a tag"));
+            }
+            w.string(&r.string(32767)?);
         }
         _ => {
             let stack = read_pinned(&mut r)?;
@@ -1884,6 +1934,36 @@ mod tests {
         assert_eq!(
             read.added,
             vec![(component::REPAIRABLE, Component::Raw(want.data))]
+        );
+    }
+
+    #[test]
+    fn stew_effects_written_down_drop_the_pinned_only_effect() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_21_8.ids().unwrap();
+        let mut stack = Stack::new(1, 1);
+        stack.added.push((
+            component::SUSPICIOUS_STEW_EFFECTS,
+            Component::StewEffects(vec![(5, 100), (39, 200)]),
+        ));
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            Template::write(&stack, &mut wire);
+        }
+        let back = {
+            let _up = ids::renumbering(old, Way::Up);
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        assert_eq!(
+            back.added,
+            vec![(
+                component::SUSPICIOUS_STEW_EFFECTS,
+                Component::StewEffects(vec![(5, 100)])
+            )]
         );
     }
 
@@ -2553,6 +2633,58 @@ mod tests {
             [1, 0x9e, 0x07, 1, 0, 8, 5]
         );
     }
+
+    /// A direct instrument's durability_damage VarInt is 26.3's alone: an older side gets the bytes without it.
+    #[test]
+    fn a_direct_instrument_has_no_durability_before_26_3() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        // Holder 0, sound "minecraft:x" with no fixed range, use duration 1.0, range 16.0, durability 2
+        // (26.3 only), an empty description.
+        let sound = b"minecraft:x";
+        let mut pinned = vec![0, 0, sound.len() as u8];
+        pinned.extend_from_slice(sound);
+        let mut old = pinned.clone();
+        pinned.extend_from_slice(&[0, 0x3f, 0x80, 0, 0, 0x41, 0x80, 0, 0, 2, 8, 0, 0]);
+        old.extend_from_slice(&[0, 0x3f, 0x80, 0, 0, 0x41, 0x80, 0, 0, 8, 0, 0]);
+        let raw = Component::Raw(pinned.clone());
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V26_2.ids().unwrap(), Way::Down);
+            raw.write(component::INSTRUMENT, &mut w);
+        }
+        assert_eq!(w.data, old);
+        // The pinned side keeps its bytes.
+        let mut w = Writer::new();
+        raw.write(component::INSTRUMENT, &mut w);
+        assert_eq!(w.data, pinned);
+    }
+
+    /// Until 26.1 provides_banner_patterns is a bare TagKey, not a HolderSet with a 0 in front: a 1.21.5
+    /// client read the HolderSet form as a tag id. Diamond 845 (0xcd 0x06), the tag as raw id 56.
+    #[test]
+    fn banner_pattern_tags_are_bare_for_1_21_5() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let version = ServerVersion::V1_21_5;
+        let tag = vec![0, 3, b'a', b':', b'b'];
+        let mut stack = Stack::new(1012, 1);
+        stack.added = vec![(
+            component::PROVIDES_BANNER_PATTERNS,
+            Component::Raw(tag.clone()),
+        )];
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            Slot::write(&Some(stack), &mut w);
+        }
+        assert_eq!(w.data, [1, 0xcd, 0x06, 1, 0, 56, 3, b'a', b':', b'b']);
+        let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
+        let read = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
+        assert_eq!(
+            read.component(component::PROVIDES_BANNER_PATTERNS),
+            Some(&Component::Raw(tag))
+        );
+    }
+
     /// Until 26.1 every stack nested in a component is ItemStack.STREAM_CODEC, the count before the item
     /// (a 1.21.11 client threw "Invalid tag id" on bundle_contents and container written item-first).
     #[test]

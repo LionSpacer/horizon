@@ -5750,7 +5750,10 @@ impl Hub {
                             // The prediction's replay starts again where the client now is.
                             if recording {
                                 let kept = g.awaiting_keeps_motion;
-                                g.record.get_or_insert_default().teleported(at, kept);
+                                let flying = g.abilities.flying;
+                                g.record
+                                    .get_or_insert_default()
+                                    .teleported_with_flight(at, kept, flying);
                             }
                         });
                         let rot = (p.yaw, p.pitch);
