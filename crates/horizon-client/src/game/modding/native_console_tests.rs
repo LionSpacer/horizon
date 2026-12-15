@@ -217,6 +217,11 @@ fn console_log_text_prefixes_the_mod_and_refuses_bad_ids() {
 #[ignore = "daily"]
 fn console_log_writes_one_prefixed_line_at_its_level() {
     with_guests(|game| {
+        // The `log` macros reach the tap only through the installed logger; a test process has none until
+        // something starts it (idempotent: a second call keeps the first logger).
+        let home =
+            std::env::temp_dir().join(format!("horizon-console-log-test-{}", std::process::id()));
+        logging::init(&home, "main");
         logging::set_tap(true);
         assert_eq!(
             game.native_console_log("coregen", ConsoleLevel::Warn, "undo done"),
