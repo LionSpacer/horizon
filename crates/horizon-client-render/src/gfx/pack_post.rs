@@ -629,8 +629,8 @@ struct Targets {
 pub(super) struct World<'a> {
     /// The block atlas and its size.
     pub atlas: Option<(wgpu::TextureView, [u32; 2])>,
-    /// Of a stitched block atlas, each sprite layer's place (`PackAtlas::rects_table`); empty
-    /// for a grid.
+    /// Each sprite's place for storage-backed programs (`PackAtlas::rects_table`);
+    /// empty when attributes supply the material instead.
     pub sprite_rects: &'a [u32],
     pub material_maps: Option<[wgpu::TextureView; 2]>,
     pub lightmap: wgpu::TextureView,
@@ -777,7 +777,9 @@ pub struct PackPost {
     down: HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     /// The per-draw uniforms of gbuffers programs.
     draws: DrawUniforms,
-    /// Set 3 of flat terrain: an unknown-source fallback and immutable state/sprite tables.
+    /// On devices using the attribute stream, resolve model/fluid ids at upload.
+    pub(super) attribute_ids: Option<Vec<i32>>,
+    /// Set 3 of pulled terrain: an unknown-source fallback and immutable state/sprite tables.
     /// Each page's bind group tracks both its vertex buffer and optional source sidecar.
     block_ids: Option<(wgpu::BindGroupLayout, wgpu::Buffer, wgpu::Buffer)>,
     page_groups: HashMap<u32, (wgpu::Buffer, Option<wgpu::Buffer>, wgpu::BindGroup)>,
@@ -2416,20 +2418,11 @@ fn build_compute(
     custom: &[(String, String)],
     pack: &Resources<'_>,
 ) -> Option<Pass> {
-    if let Some(request) = c.indirect {
-        if !pack.gpu.indirect {
-            notes.push(format!(
-                "{name}: skipped: this GPU cannot dispatch indirect compute"
-            ));
-            return None;
-        }
-        if !pack.buffers.has(request.buffer) {
-            notes.push(format!(
-                "{name}: skipped: indirect buffer {} has no `bufferObject.{}`",
-                request.buffer, request.buffer
-            ));
-            return None;
-        }
+    if let Some(reason) =
+        indirect::compute_skip_reason(device, &c, pack.gpu.indirect, |id| pack.buffers.has(id))
+    {
+        notes.push(format!("{name}: skipped: {reason}"));
+        return None;
     }
     let index = |name: &str, ty: &str| {
         pack_uniforms::index(name).or_else(|| custom_index(custom, name, ty))
@@ -2813,11 +2806,11 @@ impl PackPost {
                 .fold(0, |m, n| m | 1 << n),
             jobs: defer.then(Default::default),
         };
-        // Flat terrain resolves each quad's source state against the current pack.
+        // Both pulling paths use the same set 3. Only flat draws use the origin table.
         let block_ids = world
             .terrain
             .as_ref()
-            .filter(|g| g.table.is_some())
+            .filter(|_| !world.sprite_rects.is_empty())
             .map(|_| {
                 block_ids(device, queue, world.block_ids, world.sprite_rects).ok_or_else(|| {
                     Refused {
@@ -3625,6 +3618,7 @@ impl PackPost {
             mips_valid: 0,
             down,
             draws,
+            attribute_ids: None,
             block_ids,
             page_groups: HashMap::new(),
             gui_size: world.gui_size,
@@ -5061,6 +5055,18 @@ impl PackPost {
         let mut sizes = pass.writes.iter().map(|&(_, b)| targets.sizes[b]);
         let first = sizes.next();
         !pass.group.shadow() && pass.group != Group::Final && sizes.any(|s| Some(s) != first)
+    }
+
+    pub(super) fn with_attribute_ids(mut self, ids: impl FnOnce() -> Vec<i32>) -> Self {
+        if self.block_ids.is_none()
+            && (self.terrain.is_some()
+                || self.terrain_cutout.is_some()
+                || self.water.is_some()
+                || self.has_shadow())
+        {
+            self.attribute_ids = Some(ids());
+        }
+        self
     }
 
     /// Whether the pack draws terrain itself, or has nothing draw it.
