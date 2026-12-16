@@ -8,6 +8,7 @@
 use super::{
     Game,
     lan_crafting::{input, machine_menu},
+    lan_stations::Answer,
 };
 use horizon_client::furnace::FurnaceCooking;
 use horizon_client::{
@@ -261,7 +262,7 @@ impl Game<'_> {
             let _ = menu.click(env, slot, button, mode);
         };
         if self.lan_station_own_slots(target).is_some() {
-            self.lan_station_op_as(target, viewer, None, op)
+            self.lan_station_op_as(target, viewer, None, Answer::Whole, op)
         } else if self.lan_crafting_table_own_slots(target).is_some() {
             self.lan_view_table_click(viewer, target, op)
         } else if self
