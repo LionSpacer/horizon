@@ -3370,7 +3370,7 @@ impl Game<'_> {
                 }
             }
             "ban-ip" if !rest.is_empty() => {
-                self.console_ban_ip(&state.lists, &rest);
+                self.console_ban_ip(lists, &rest);
             }
             "pardon-ip" if !rest.is_empty() => {
                 let ip = rest[0].to_owned();
