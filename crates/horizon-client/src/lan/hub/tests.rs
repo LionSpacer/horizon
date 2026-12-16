@@ -1,3 +1,4 @@
+mod anticheat_lag_alerts_tests;
 mod anticheat_stream_tests;
 mod block_send_bench;
 mod bundle_sound_tests;
@@ -4224,6 +4225,7 @@ fn blatant_setback_discards_unconsumed_movement() {
             from: trusted,
             to: reported,
             on_ground: false,
+            horizontal_collision: false,
             rests_on_ground: false,
             boundary: None,
         });
