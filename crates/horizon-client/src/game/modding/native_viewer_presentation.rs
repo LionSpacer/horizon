@@ -114,12 +114,17 @@ impl Game<'_> {
                 }
                 Some(play::NumberFormat::Fixed(tag))
             }
-            None => None,
+            // No text: the format the board keeps for this score comes back (none sent would
+            // clear it for this client).
+            None => horizon_client::lan::scoreboard::wire_number_format(
+                self.score
+                    .board
+                    .scores
+                    .get(target)
+                    .and_then(|scores| scores.get(&objective))
+                    .and_then(|s| s.number_format.as_ref()),
+            ),
         };
-        // The receiver reads the owner as a string of at most 32767 UTF-16 units.
-        if target.encode_utf16().count() > 32767 {
-            return Err(View::TooLarge);
-        }
         // The score keeps the display name it has: the packet would clear it otherwise.
         let display = self
             .score
