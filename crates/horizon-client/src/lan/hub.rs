@@ -7060,6 +7060,9 @@ impl Hub {
                 g.send(&C::RemoveEntities(play::RemoveEntities { ids: vec![id] }));
             }
             g.tracker.clear();
+            // The client drops every world it viewed on a Respawn that is no travel into one of them
+            // (`enter_respawn_level`): the server forgets them too, and opens again what the areas ask.
+            g.viewed.forget_views();
             g.center = None;
             g.center_sent = None;
             g.send(&C::Respawn(play::Respawn {
