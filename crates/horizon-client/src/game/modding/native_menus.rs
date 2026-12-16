@@ -208,6 +208,12 @@ impl Game<'_> {
             return Err(Refusal::Client);
         }
         let conn = self.native_conn(viewer).ok_or(Refusal::NoViewer)?;
+        let title = component_nbt(&title.component());
+        // A title the client could not read (a string past 65535 bytes) is refused before any window
+        // opens, as the merchant window does.
+        if horizon_protocol::buf::check_network_nbt(&title).is_err() {
+            return Err(Refusal::Title(mod_api::text::TextFormError::Malformed));
+        }
         let host = self.lan.as_ref().ok_or(Refusal::NoViewer)?;
         host.hub
             .check_player_view(conn, target, kind)
@@ -226,7 +232,7 @@ impl Game<'_> {
             .as_mut()
             .ok_or(Refusal::NoViewer)?
             .hub
-            .open_player_view(conn, target, kind, component_nbt(&title.component()));
+            .open_player_view(conn, target, kind, title);
         if window.is_some() {
             self.player_menu_opening(conn);
         }
