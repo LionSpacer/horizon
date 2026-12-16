@@ -157,22 +157,21 @@ impl Game<'_> {
         if level.dimension() != self.dim.key() {
             return Err(Refusal::OtherLevel);
         }
+        // The level in place must also be the target player's: a guest standing in another
+        // dimension is not sent this world's block. (A handle with no connection falls
+        // through to `player_show_block`'s own refusal below.)
+        if let Ok(conn) = self.player_connection(player)
+            && let Some(guest) = self.lan.as_ref().and_then(|lan| lan.hub.guest(conn))
+            && guest.dimension != self.dim.id()
+        {
+            return Err(Refusal::OtherLevel);
+        }
         let [x, y, z] = pos;
         if !self.world.shape.contains_y(y) {
             return Err(Refusal::OutOfWorld { pos });
         }
         if !self.world.loaded(x, z) {
             return Err(Refusal::NotLoaded { pos });
-        }
-        // The block read is this level's, so the player must be in this level too.
-        let conn = self.player_connection(player)?;
-        let in_level = self
-            .lan
-            .as_ref()
-            .and_then(|lan| lan.hub.guest(conn))
-            .is_some_and(|guest| guest.dimension == self.dim.id());
-        if !in_level {
-            return Err(Refusal::OtherLevel);
         }
         let state = self.world.block(x, y, z);
         self.player_show_block(player, pos, state)
@@ -202,11 +201,14 @@ impl Game<'_> {
         }
         // A target hidden by a permission node is shown to the viewers it grants; not while it
         // is being sent again.
-        let refreshing = self
-            .lan
-            .as_ref()
-            .is_some_and(|lan| lan.hub.is_refreshing(t.uuid));
-        let hidden = hidden.filter(|_| refreshing || !v.tracker.sees_hidden(t.uuid));
+        let (refreshing, node_hidden) = self.lan.as_ref().map_or((false, false), |lan| {
+            (
+                lan.hub.is_refreshing(t.uuid),
+                lan.hub.node_hidden.contains_key(&t.uuid),
+            )
+        });
+        let hidden =
+            hidden.filter(|_| refreshing || !(node_hidden && v.tracker.sees_hidden(t.uuid)));
         Ok(player_shown(
             v.spectator(),
             v.permission,

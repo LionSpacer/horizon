@@ -38,6 +38,8 @@ mod tests {
     fn a_simulation_distance_is_sent_to_that_player_only() {
         with_game(|game| {
             let player = add_guest(game);
+            // The guest's connection is 1 (its uuid is 123), and the packet is read inside
+            // the turn: leaving it drains `guest_packets` to the connection.
             game.as_guest(1, |game| {
                 assert!(game.player_set_simulation_distance(player, 6));
                 assert!(!game.player_set_simulation_distance(player, 1));

@@ -28,7 +28,8 @@ pub(super) fn facing(yaw: f32) -> &'static str {
 
 impl Game<'_> {
     /// Moves the entity to `pos` in its level (`Entity.teleportTo`), as
-    /// `/tp` does: a player is placed there and told, a rider gets off. With
+    /// `/tp` does, except vanilla's `resetCamera` stays false here (this is a
+    /// mod-API move, not the command): a player is placed there and told, a rider gets off. With
     /// `rotation` (yaw, pitch in degrees) it also turns. False for a position
     /// outside the world's bounds, for wall-mounted entities or dragon parts, or when the
     /// requested rotation cannot be stored.
@@ -41,7 +42,7 @@ impl Game<'_> {
         let Some(t) = self.teleport_target(entity, pos, rotation) else {
             return false;
         };
-        self.teleport_to(t, pos, rotation, true);
+        self.teleport_to(t, pos, rotation, true, false);
         self.teleport_stops(t);
         true
     }
@@ -126,7 +127,7 @@ impl Game<'_> {
             })
             .flatten()
         });
-        self.teleport_to(t, to, None, false);
+        self.teleport_to(t, to, None, false, false);
         if let Some(motion) = motion {
             self.restore_transition_motion(t, motion);
         }
@@ -222,7 +223,7 @@ impl Game<'_> {
     ) -> bool {
         if self.target_level(t) == level {
             let motion = self.transition_motion(t);
-            self.teleport_to(t, pos, rotation, true);
+            self.teleport_to(t, pos, rotation, true, false);
             if let Some(motion) = motion {
                 self.restore_transition_motion(t, motion);
             }
@@ -416,10 +417,23 @@ impl Game<'_> {
     /// for an entity that is not a player.
     pub(super) fn player_set_sneaking(&mut self, player: PlayerRef, sneaking: bool) -> bool {
         match self.native_entity_target(player.entity()) {
-            Some(Target::Player) => self.player.as_mut().is_some_and(|motion| {
-                motion.shift_key_down = sneaking;
-                true
-            }),
+            Some(Target::Player) => {
+                let set = self.player.as_mut().is_some_and(|motion| {
+                    motion.shift_key_down = sneaking;
+                    true
+                });
+                // The acting guest's record is what other players' flags and the guest's own
+                // tick read, so it moves with the swapped-in body.
+                if set
+                    && let Some(conn) = self.lan_acting
+                    && let Some(host) = self.lan.as_mut()
+                {
+                    let _ = host
+                        .hub
+                        .update_guest(conn, |guest| guest.sneaking = sneaking);
+                }
+                set
+            }
             // A guest's ticking and packet sync read `Guest.sneaking`, so write that and the
             // body projection (`motion.shift_key_down`) together.
             Some(Target::Guest(conn)) => self
@@ -662,6 +676,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 check_interval: 0,
+                size_answer: None,
             });
             let painting = game.entity(15).unwrap();
             assert!(!painting.teleport_to(game, [1.0, 64.0, 0.0], None));
