@@ -499,14 +499,6 @@ for the chests and signs it restores; then the same call with `false` lets them 
 restart in the middle leaves nothing held. Load a large area in batches: each forced chunk stays in memory until its
 ticket goes.
 
-`edit_blocks` leaves out the runs in chunks that aren't loaded. A mod that writes far from the players (a block
-log's rollback) loads those chunks first and keeps them while it writes: `chunk.set_transient_forced(host,
-controller, operation, true, false)` on each chunk, under one `operation` id of its own; then, once `chunk.loaded(host)`
-is true for all of them (check each tick, or count the `chunk_load` hooks), the edit, with `block_entity_replace_data`
-for the chests and signs it restores; then the same call with `false` lets them go. The ticket is never saved, so a
-restart in the middle leaves nothing held. Load a large area in batches: each forced chunk stays in memory until its
-ticket goes.
-
 Where Horizon differs from vanilla: vanilla sends and relights per edit and has no call that lights a set of chunks at once, so `relight_chunks` only queues the work (256 chunks a call, 4096 columns waiting) and never stalls the server thread; `show_block` and `place_block` check the position and the state before anything runs, where vanilla's packet and `setBlock` would wrap or ignore them.
 
 A command usage may also name `<pos:vec3>` (`Vec3Argument.vec3()`): the point typed, delivered as `CommandArgumentValue::Vec3([f64; 3])`. A whole x or z is the block's centre (`1` is `1.5`) and y is as typed; relative and local coordinates resolve against the command's source. Fewer than three numbers, or text, is a parse error and the command does not run.
