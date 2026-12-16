@@ -135,7 +135,7 @@ fn nesting(tag: &horizon_core::nbt::Tag) -> usize {
     use horizon_core::nbt::Tag;
     match tag {
         Tag::List(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
-        Tag::Compound(entries) => 1 + entries.values().map(|v| nesting(v)).max().unwrap_or(0),
+        Tag::Compound(entries) => 1 + entries.values().map(nesting).max().unwrap_or(0),
         _ => 0,
     }
 }
