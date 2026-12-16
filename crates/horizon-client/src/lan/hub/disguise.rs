@@ -68,6 +68,11 @@ impl Hub {
         changed
     }
 
+    /// Whether the entity `uuid`'s disguise changed and its clients have not been sent it again.
+    pub fn disguise_repair_pending(&self, uuid: u128) -> bool {
+        self.disguise_dirty.iter().any(|d| d.0 == uuid)
+    }
+
     /// The type a mod shows the entity `uuid` as.
     pub fn disguise_of(&self, uuid: u128) -> Option<&str> {
         self.disguises.get(&uuid).map(|k| &**k)
