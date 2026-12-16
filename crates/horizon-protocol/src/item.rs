@@ -591,10 +591,13 @@ impl Component {
                     let converted = v1_21_5::write(kind, bytes).unwrap_or_else(|| bytes.to_vec());
                     write_untyped_bees(&converted).ok()
                 } else if kind == component::ENTITY_DATA || kind == component::BLOCK_ENTITY_DATA {
-                    // The same order: the pre-1.21.5 text conversion keeps the type VarInt,
-                    // this one strips it (before 1.21.9) or renumbers it (from 1.21.9).
-                    let converted = v1_21_5::write(kind, bytes).unwrap_or_else(|| bytes.to_vec());
-                    typed_entity_data_down(kind, &converted)
+                    // The type is renumbered (and the pre-1.21.5 text converted) first; before 1.21.9 the
+                    // client reads no type at all, so a type its registry lacks is no reason to keep it.
+                    match v1_21_5::write(kind, bytes) {
+                        Some(converted) => typed_entity_data_down(&converted),
+                        None => typed_entity_data_down(bytes)
+                            .filter(|_| ids::quirks_written().bees_without_entity_type),
+                    }
                 } else if kind == component::DAMAGE_RESISTANT && bare_tag_resistance_down() {
                     write_tag_resistance(bytes).ok()
                 } else if kind == component::INSTRUMENT {
@@ -960,32 +963,25 @@ fn write_untyped_bees(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(w.data)
 }
 
-/// entity_data and block_entity_data for an older client. From 1.21.9 both are TypedEntityData: the registry id of
-/// the entity or block entity type, then the compound. Before 1.21.9 (`bees_without_entity_type`) the id is left
-/// out. Otherwise the id is renumbered to the client's registry; `None` keeps the value as it is when that client
-/// has no such type.
-fn typed_entity_data_down(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
+/// entity_data and block_entity_data for an older client, after `v1_21_5::write` renumbered the type id to the
+/// client's registry (and put the text in the older form). From 1.21.9 both are TypedEntityData: the id, then the
+/// compound, so they stay as they are. Before 1.21.9 (`bees_without_entity_type`) the id is left out and the
+/// compound stands alone. `None` keeps the value as it is.
+fn typed_entity_data_down(bytes: &[u8]) -> Option<Vec<u8>> {
     let Some((active, ids::Way::Down)) = ids::active() else {
         return None;
     };
+    if !active.quirks.bees_without_entity_type {
+        return Some(bytes.to_vec());
+    }
     let mut r = Reader::new(bytes);
-    let id = r.varint().ok()?;
+    r.varint().ok()?;
     let start = r.position();
     r.nbt().ok()?;
     if r.remaining() != 0 {
         return None;
     }
-    let mut w = Writer::new();
-    if !active.quirks.bees_without_entity_type {
-        let id = if kind == component::BLOCK_ENTITY_DATA {
-            active.block_entity_type.down(id)?
-        } else {
-            ids::down_or_substitute(active.entity_type, active.substitutes.entity_type, id)?
-        };
-        w.varint(id);
-    }
-    w.bytes(r.since(start));
-    Some(w.data)
+    Some(r.since(start).to_vec())
 }
 
 /// entity_data and block_entity_data from an older client, the way back of [`typed_entity_data_down`]. From 1.21.9

@@ -779,7 +779,12 @@ mod tests {
         ] {
             let mut raw = Writer::new();
             if typed {
-                raw.varint(54);
+                // A block entity type's id: 54 is none of the block entities'.
+                raw.varint(if kind == component::BLOCK_ENTITY_DATA {
+                    25
+                } else {
+                    54
+                });
             }
             raw.nbt(&Tag::compound([("CustomName", styled_click())]));
             let mut w = Writer::new();
@@ -885,24 +890,33 @@ mod tests {
     #[test]
     fn a_1_21_5_literal_quoted_name_is_not_parsed_as_json() {
         let mut sender = Writer::new();
-        sender.varint(54);
+        sender.varint(1);
         sender.nbt(&Tag::compound([(
             "CustomName",
             Tag::String("\"Bob\"".into()),
         )]));
+        sender.varint(600);
+        sender.varint(0);
         let read = {
             let _up = ids::renumbering(ServerVersion::V1_21_5.ids().unwrap(), Way::Up);
-            Component::read(component::ENTITY_DATA, &mut Reader::new(&sender.data)).unwrap()
+            Component::read(component::BEES, &mut Reader::new(&sender.data)).unwrap()
         };
         let Component::Raw(bytes) = read else {
-            panic!("entity data reads raw");
+            panic!("bees read raw");
         };
         let mut r = Reader::new(&bytes);
-        assert_eq!(r.varint().unwrap(), 54);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(
+            r.varint().unwrap(),
+            crate::adapter::pinned_ids::entity_type::BEE
+        );
         assert_eq!(
             r.nbt().unwrap().get("CustomName"),
             Some(&Tag::String("\"Bob\"".into()))
         );
+        assert_eq!(r.varint().unwrap(), 600);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
     }
 
     fn bytes(hex: &str) -> Vec<u8> {
