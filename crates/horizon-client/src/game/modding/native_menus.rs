@@ -314,6 +314,11 @@ impl Game<'_> {
         }
         let conn = self.native_conn(uuid).ok_or(MenuItemsRefusal::NoPlayer)?;
         let host = self.lan.as_mut().ok_or(MenuItemsRefusal::NoPlayer)?;
+        // A player view mirrors another player's storage and is refreshed from it every tick: a write
+        // would report success and be overwritten, so it is refused as a menu that is not the mod's own.
+        if host.hub.view_of_player(uuid).is_some() {
+            return Err(MenuItemsRefusal::NotOpen);
+        }
         if host.hub.provenance_on() {
             for stack in items.iter_mut().flatten() {
                 stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
