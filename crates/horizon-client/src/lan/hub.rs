@@ -7103,6 +7103,16 @@ impl Hub {
             g.post_effects_dirty = false;
             g.send(&C::PostEffects(play::PostEffects { effects: list }));
         });
+        // The remove and the Respawn dropped the client's player and level attachments: they are queued again, as
+        // `send_level_info` does for the other respawn paths.
+        if self.sync_attachments {
+            let uuid = self.guests[i].uuid;
+            queue_snapshots(
+                &mut self.attachment_snapshots,
+                uuid,
+                [Holder::Level, Holder::Player(uuid)],
+            );
+        }
         // `PlayerList.respawn` ends with `sendPlayerPermissionLevel`: the new client player has no operator level
         // yet (the command tree follows from the caller, which asks the permission nodes).
         self.send_level_event(i);
