@@ -70,7 +70,7 @@ impl Game<'_> {
     /// `ItemStack.CODEC` written as SNBT, the inverse of `item_from_snbt`: the compound
     /// `{id, count, components}`. None for air, an item this world lacks, and a count the codec
     /// does not read (outside 1 to 99), and for a stack with a string that is not valid UTF-16
-    /// (SNBT text cannot hold it), a NaN or infinite number, or text longer than `item_from_snbt` reads. The text is the stack after the item prototype's
+    /// (SNBT text cannot hold it), a NaN or infinite number, nesting deeper than `item_from_snbt` reads (512), or text longer than it reads. The text is the stack after the item prototype's
     /// normalization (for example a zero damage on a durable item is not written), so reading
     /// it back gives that normalized stack, not always an identical one.
     pub(super) fn item_to_snbt(&self, stack: &ItemStack) -> Option<String> {
@@ -81,7 +81,7 @@ impl Game<'_> {
             return None;
         }
         let tag = horizon_items::item_nbt::item_to_nbt_with_items(stack, self.items());
-        if !writes_as_snbt(&tag) {
+        if !writes_as_snbt(&tag) || nesting(&tag) > MAX_SNBT_DEPTH {
             return None;
         }
         // The text must stay within what `item_from_snbt` reads.
@@ -123,6 +123,20 @@ impl Game<'_> {
                 || horizon_protocol::item::custom::entries().any(|(_, name)| name == id)
         })
         .map_err(map_item_json_error)
+    }
+}
+
+/// How deep the SNBT parser reads containers (`nbt_snbt.rs` stops at 512): a deeper tag is text
+/// `item_from_snbt` refuses.
+const MAX_SNBT_DEPTH: usize = 512;
+
+/// The nesting of compounds and lists in `tag`: 0 for a value, 1 for a compound or list holding values.
+fn nesting(tag: &horizon_core::nbt::Tag) -> usize {
+    use horizon_core::nbt::Tag;
+    match tag {
+        Tag::List(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
+        Tag::Compound(entries) => 1 + entries.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0),
+        _ => 0,
     }
 }
 
