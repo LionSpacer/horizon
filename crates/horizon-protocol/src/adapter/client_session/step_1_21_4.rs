@@ -1571,10 +1571,7 @@ mod tests {
                 (10, serializer::BOOLEAN, Value::Bool(true)),
             ],
         };
-        minecart_display_up_to_1_21_4(
-            Some(translate::client_layout_v1_21_4::MINECARTS[0]),
-            &mut d,
-        );
+        minecart_display_up_to_1_21_4(Some(translate::client_layout_v1_21_4::MINECARTS[0]), &mut d);
         // Stone is state 1 in every release. 1.20.2 reads int, int, boolean at 11, 12, 13 (its shaking is at 8 to 10).
         assert_eq!(
             d.values,
