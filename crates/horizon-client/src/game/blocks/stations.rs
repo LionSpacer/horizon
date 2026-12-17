@@ -696,6 +696,15 @@ impl Game<'_> {
             }
         }
     }
+    /// `prepare_smithing` for the player's own smithing table (singleplayer, the LAN host): the
+    /// mods change the result the recipes made, as they do for a LAN guest's
+    /// (`lan_stations`).
+    fn prepare_smithing_answer(&mut self, s: &mut Station) {
+        let (player, name) = (self.own_uuid(), self.own_profile_name());
+        let mut result = s.result.clone();
+        self.native_prepare_smithing(player, &name, s.pos, &mut result);
+        s.result = result;
+    }
     /// `slotsChanged` / `createResult` for the open station.
     pub(super) fn station_changed(&mut self) {
         let Some(mut s) = self.station.take() else {
@@ -778,6 +787,9 @@ impl Game<'_> {
             // The menu engine keeps the cartography table's, the loom's and
             // the stonecutter's state (Game::menu_session).
             Kind::Cartography | Kind::Loom | Kind::Stonecutter => {}
+        }
+        if s.kind == Kind::Smithing {
+            self.prepare_smithing_answer(&mut s);
         }
         self.station = Some(s);
     }
@@ -1385,7 +1397,9 @@ impl Game<'_> {
     }
     /// `AnvilScreen.keyPressed`: the rename box handles the key.
     pub(super) fn station_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
-        let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
+        // `EditBox.keyPressed` (the anvil's rename box): the word modifier
+        // is `hasControlDownWithQuirk`.
+        let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
         let Some(s) = self.station.as_mut() else {
             return false;
         };
@@ -3747,3 +3761,40 @@ mod brewing_tick_tests;
 #[cfg(test)]
 #[path = "stations/stonecutter_scroll_tests.rs"]
 mod stonecutter_scroll_tests;
+
+#[cfg(test)]
+mod quirk_tests {
+    use super::{Game, Kind, Station};
+    use std::sync::Arc;
+    use winit::keyboard::KeyCode;
+
+    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
+        std::env::var_os("HORIZON_TEST_RESOURCES")?;
+        Some(crate::game::game_tests::tests::server_game(resources))
+    }
+
+    /// `EditBox.keyPressed` on the anvil's rename box word-steps on
+    /// `hasControlDownWithQuirk`, so a physically held edit modifier (no
+    /// modifiers word bit) deletes the word, where plain Ctrl would delete
+    /// one character.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_the_anvil_name() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        let mut station = Station::new(Kind::Anvil, [0; 3]);
+        station.inputs[0] = Some(super::ItemStack::new("minecraft:iron_sword", 1));
+        station.rename.editable = true;
+        station.rename.set_value("hello world");
+        game.station = Some(station);
+        game.modifiers = winit::keyboard::ModifiersState::empty();
+        if cfg!(target_os = "macos") {
+            game.physical_keys.insert(KeyCode::SuperLeft);
+        } else {
+            game.physical_keys.insert(KeyCode::ControlLeft);
+        }
+        assert!(game.station_key(KeyCode::Backspace));
+        assert_eq!(game.station.as_ref().unwrap().rename.value, "hello ");
+    }
+}

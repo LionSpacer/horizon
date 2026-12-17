@@ -129,7 +129,7 @@ impl Game<'_> {
             Some(title) => title,
             None => self.merchant_display_name(&state),
         };
-        if !self.guest_may_open(conn, "minecraft:merchant", None) {
+        if !self.guest_may_open(conn, "minecraft:merchant", None, false) {
             self.merchant_closed(&mut state);
             return None;
         }
