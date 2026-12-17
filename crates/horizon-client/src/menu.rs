@@ -137,6 +137,17 @@ pub struct Env<'a> {
     /// The mods' `menu_slot_rules`, lent by the game with the read-only `Host` behind it (none
     /// keeps every slot's own answer: a data-only consumer, or a click made without the game).
     pub slot_rules: Option<&'a dyn SlotRules>,
+    /// `ItemPart::item_name`, lent by the game with the read-only `Host` behind it so
+    /// `AnvilMenu.createResult` compares the rename box against the same hover name the client
+    /// and commands show (none keeps the data-only hover name).
+    pub item_names: Option<&'a dyn ItemNames>,
+}
+
+/// `ItemPart::item_name` inside a menu, which cannot reach the game: the game lends the menu
+/// itself as [`Env::item_names`], with the read-only `Host` behind it.
+pub trait ItemNames {
+    /// `ItemStack.getHoverName` as plain text, consulting `ItemPart::item_name`.
+    fn hover_name(&self, stack: &ItemStack) -> String;
 }
 
 impl<'a> Env<'a> {
@@ -144,6 +155,14 @@ impl<'a> Env<'a> {
     pub fn stonecutting(&self) -> &'a [crate::stations::Stonecutting] {
         self.stonecutting
             .map_or(&self.station_recipes.stonecutting, |table| table)
+    }
+    /// `ItemStack.getHoverName` as plain text: the game's (with `ItemPart::item_name`), else
+    /// the data-only hover name.
+    pub fn hover_name(&self, stack: &ItemStack) -> String {
+        self.item_names.map_or_else(
+            || crate::stations::hover_name(self.names, stack),
+            |names| names.hover_name(stack),
+        )
     }
 }
 
@@ -403,6 +422,9 @@ impl SlotView for MenuSlotView<'_, '_> {
             self.may_pickup() && self.may_place(&empty)
         }
     }
+    fn set(&mut self, stack: Option<ItemStack>) {
+        self.menu.put(self.env, self.slot, stack);
+    }
     fn safe_insert(&mut self, mut stack: Option<ItemStack>, count: u32) -> Option<ItemStack> {
         self.menu
             .safe_insert(self.env, self.slot, &mut stack, count);
@@ -413,7 +435,7 @@ impl SlotView for MenuSlotView<'_, '_> {
     }
 }
 
-/// NeoForge's `ItemStackedOnOtherEvent`, before either item override.
+/// NeoForge's `ItemStackedOnOtherEvent` or one item's click override, by direction.
 #[inline(never)]
 pub fn native_item_stacked_on_other(
     context: &LoopContext,
@@ -709,6 +731,20 @@ impl Menu {
                     },
                 }));
                 player(&mut slots);
+                if t.player_equipment {
+                    for (i, eq) in [3usize, 2, 1, 0].into_iter().enumerate() {
+                        slots.push(Slot {
+                            container: PLAYER,
+                            index: 39 - i,
+                            role: Role::Armor(eq),
+                        });
+                    }
+                    slots.push(Slot {
+                        container: PLAYER,
+                        index: OFFHAND,
+                        role: Role::Plain,
+                    });
+                }
             }
             Kind::Crafter | Kind::CrafterBlock => {
                 containers[MAIN] = vec![None; 9];
@@ -940,6 +976,7 @@ impl Menu {
                 selected: 0,
                 drops: Vec::new(),
                 dropped: Vec::new(),
+                throws_left: None,
                 quick_status: 0,
                 quick_type: 0,
                 quick_slots: Vec::new(),
@@ -1089,7 +1126,9 @@ impl Menu {
     /// Container slot `slot` of a mod menu type is left out by its screen.
     pub fn hide_slot(&mut self, slot: usize) {
         self.touch();
-        if matches!(self.state.kind, Kind::Mod(_)) && slot < self.state.slots.len() - 36 {
+        if let Kind::Mod(t) = self.state.kind
+            && slot < t.slots
+        {
             self.state.slots[slot].role = Role::Hidden;
         }
     }
@@ -1346,7 +1385,7 @@ impl Menu {
         self.touch();
         let hover = self.state.containers[MAIN][0]
             .as_ref()
-            .map(|i| crate::stations::hover_name(env.names, i))
+            .map(|i| env.hover_name(i))
             .unwrap_or_default();
         let out = crate::stations::anvil_result(
             env.enchantments,
@@ -1637,10 +1676,20 @@ impl Menu {
     /// crafting grid's result is the menu's (`ResultContainer`), never the
     /// block entity's: its slot there is passed by and the result follows the
     /// grid.
+    /// How many of this menu's slots are the mod container's own slots (the
+    /// declared `Kind::Mod` count), excluding the player's appended inventory,
+    /// armour and off-hand slots.
+    fn container_slot_count(&self) -> usize {
+        match self.state.kind {
+            Kind::Mod(t) => t.slots,
+            _ => self.state.slots.len() - 36,
+        }
+    }
+
     pub fn load_container(&mut self, env: &Env, items: &[Option<ItemStack>]) {
         self.touch();
         let result = self.mod_crafting().map(|c| c.result);
-        for (k, stack) in items.iter().enumerate().take(self.state.slots.len() - 36) {
+        for (k, stack) in items.iter().enumerate().take(self.container_slot_count()) {
             if Some(k) != result {
                 self.put(env, k, stack.clone());
             }
@@ -1652,7 +1701,7 @@ impl Menu {
     /// crafting result's left empty.
     pub fn container_items(&self) -> Vec<Option<ItemStack>> {
         let result = self.mod_crafting().map(|c| c.result);
-        (0..self.state.slots.len() - 36)
+        (0..self.container_slot_count())
             .map(|k| (Some(k) != result).then(|| self.slot(k).cloned()).flatten())
             .collect()
     }
@@ -1686,8 +1735,8 @@ impl Menu {
         item_max_stack(Some(env.loop_context), env.items, stack)
     }
 
-    fn damageable(env: &Env, stack: &ItemStack) -> bool {
-        env.items.get(&stack.item).is_some_and(|i| i.max_damage > 0)
+    fn damaged(env: &Env, stack: &ItemStack) -> bool {
+        crate::stations::is_damaged(env.items, stack)
     }
 
     /// `ItemStack.isStackable`.
@@ -1700,7 +1749,7 @@ impl Menu {
     }
 
     fn is_fuel(env: &Env, stack: &ItemStack) -> bool {
-        env.items.get(&stack.item).is_some_and(|i| i.fuel.is_some())
+        crate::providers::cooking_fuel(env.items, stack).is_some()
     }
 
     // ---- Slot ----
@@ -2359,10 +2408,12 @@ pub fn item_max_stack(context: Option<&LoopContext>, items: &Items, stack: &Item
     max
 }
 
-/// Whether a stack can merge in the player's inventory.
+/// Whether a stack can merge in the player's inventory: `ItemStack.isStackable`
+/// (`getMaxStackSize > 1 && !isDamaged`), read from the stack's own components,
+/// so a patched `minecraft:max_damage`/`minecraft:unbreakable` — not the item's
+/// default durability — decides.
 fn stackable(context: Option<&LoopContext>, items: &Items, stack: &ItemStack) -> bool {
-    item_max_stack(context, items, stack) > 1
-        && !(stack.damage > 0 && items.get(&stack.item).is_some_and(|i| i.max_damage > 0))
+    item_max_stack(context, items, stack) > 1 && !crate::stations::is_damaged(items, stack)
 }
 
 /// `Inventory.getSlotWithRemainingSpace`, preferring selected and offhand slots.
@@ -2394,7 +2445,7 @@ pub(crate) fn inventory_add(
     if stack.count == 0 || &*stack.item == "minecraft:air" {
         return false;
     }
-    if items.get(&stack.item).is_some_and(|i| i.max_damage > 0) && stack.damage > 0 {
+    if crate::stations::is_damaged(items, stack) {
         if let Some(slot) = inventory[..36].iter().position(Option::is_none) {
             inventory[slot] = Some(stack.clone());
             stack.count = 0;
@@ -2507,25 +2558,56 @@ impl Menu {
                     return None;
                 }
             }
-            // A crafting grid's result: CraftingMenu.quickMoveStack's.
+            // A crafting grid's result: CraftingMenu.quickMoveStack's (always to
+            // the 36 inventory slots, never into equipment slots).
             Kind::Mod(t) if self.state.slots[index].role == Role::CraftResult => {
                 after_take = true;
                 Self::map_crafted(env.maps, &mut stack);
                 self.state.containers[RESULT][0] = Some(stack.clone());
-                if !self.move_to(env, &mut stack, t.slots, total, true) {
+                if !self.move_to(env, &mut stack, t.slots, t.slots + 36, true) {
                     return None;
                 }
             }
-            // ChestMenu.quickMoveStack over the mod's slots.
+            // ChestMenu.quickMoveStack over the mod's slots; when the menu
+            // declares `player_equipment`, an inventory shift-click that the
+            // container refuses falls through to `InventoryMenu`'s armour and
+            // off-hand equip rule, and a shift-click from an equipment slot
+            // returns to the inventory.
             Kind::Mod(t) => {
                 check_count = false;
                 let n = t.slots;
+                let inv_end = n + 36;
                 if index < n {
-                    if !self.move_to(env, &mut stack, n, total, true) {
+                    if !self.move_to(env, &mut stack, n, inv_end, true) {
+                        return None;
+                    }
+                } else if index >= inv_end {
+                    if !self.move_to(env, &mut stack, n, inv_end, false) {
                         return None;
                     }
                 } else if !self.move_to(env, &mut stack, 0, n, false) {
-                    return None;
+                    if !t.player_equipment {
+                        return None;
+                    }
+                    match Self::equip(env, &clicked) {
+                        Equip::Armor(eq) => {
+                            let pos = inv_end + (3 - eq);
+                            if self.has_item(pos)
+                                || !self.move_to(env, &mut stack, pos, pos + 1, false)
+                            {
+                                return None;
+                            }
+                        }
+                        Equip::Offhand => {
+                            let pos = inv_end + 4;
+                            if self.has_item(pos)
+                                || !self.move_to(env, &mut stack, pos, pos + 1, false)
+                            {
+                                return None;
+                            }
+                        }
+                        Equip::Other => return None,
+                    }
                 }
             }
             Kind::Shulker => {
@@ -3183,7 +3265,7 @@ pub(crate) mod tests {
 
     /// An item tab's ItemPickerMenu: the 45 display slots show `shown`.
     fn with_picker(shown: &str, test: impl FnOnce(&Env, &mut Menu)) {
-        with_menu(Kind::ItemPicker, |env, menu| {
+        with_bare_menu(Kind::ItemPicker, |env, menu| {
             assert_eq!(menu.slot_count(), 54);
             for i in 0..45 {
                 menu.set_slot(env, i, stack(shown, 1));
@@ -3196,7 +3278,7 @@ pub(crate) mod tests {
     /// vanilla's default of one, so two cannot merge into one slot.
     #[test]
     fn a_removed_max_stack_size_leaves_one_per_slot() {
-        with_menu(Kind::Inventory, |env, menu| {
+        with_bare_menu(Kind::Inventory, |env, menu| {
             let removed = || {
                 Some(horizon_core::nbt::Tag::compound(Vec::<(
                     &str,
@@ -3229,13 +3311,37 @@ pub(crate) mod tests {
             })
     }
 
-    /// A menu over the game's data (`resource_root`); skipped without it.
-    pub(crate) fn with_menu(kind: Kind, test: impl FnOnce(&Env, &mut Menu)) {
+    /// The game's prepared data, panicking naming `required` when it is absent.
+    pub(crate) fn mandatory_resource_root(required: &str) -> std::path::PathBuf {
         let root = resource_root();
-        if !root.join("items.json").exists() {
-            return;
-        }
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let missing = root.join(required);
+        assert!(
+            missing.exists(),
+            "prepared test resources missing: {} (set HORIZON_TEST_RESOURCES or \
+             prepare the client resources in this checkout)",
+            missing.display()
+        );
+        root
+    }
+
+    /// A menu over a bare test environment with no vanilla data.
+    pub(crate) fn with_bare_menu(kind: Kind, test: impl FnOnce(&Env, &mut Menu)) {
+        bare_env(|env| {
+            let mut menu = Menu::new(kind);
+            menu.creative = true;
+            test(env, &mut menu);
+        });
+    }
+
+    /// A menu over the game's prepared data (`mandatory_resource_root`).
+    pub(crate) fn with_menu(kind: Kind, test: impl FnOnce(&Env, &mut Menu)) {
+        let root = mandatory_resource_root("items.json");
+        let defaults = horizon_world::item_defaults::read(&root).unwrap_or_else(|e| {
+            panic!(
+                "prepared item defaults missing at {}: {e}",
+                root.join("items.json").display()
+            )
+        });
         let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
         let recipes = Recipes::load(
             &root,
@@ -3273,6 +3379,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         let mut menu = Menu::new(kind);
         menu.creative = true;
@@ -3282,9 +3389,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "daily"]
     fn staged_slot_refusal_restores_contents_and_on_take_side_effects() {
-        let mut ran = false;
         with_menu(Kind::Brewing, |env, menu| {
-            ran = true;
             let potion = ItemStack::new("minecraft:potion", 1);
             for take in [false, true] {
                 for accepted in [false, true] {
@@ -3322,7 +3427,6 @@ pub(crate) mod tests {
                 }
             }
         });
-        assert!(ran, "prepared menu fixture was not loaded");
     }
 
     #[test]
@@ -3339,7 +3443,7 @@ pub(crate) mod tests {
 
     #[test]
     fn inventory_add_respects_component_cap_and_remainder() {
-        with_menu(Kind::Inventory, |env, menu| {
+        with_bare_menu(Kind::Inventory, |env, menu| {
             menu.creative = false;
             let mut item = ItemStack::new("minecraft:stone", 15);
             item.data_mut().set_other(
@@ -3379,9 +3483,84 @@ pub(crate) mod tests {
         }
     }
 
+    /// `Inventory.add` and `ItemStack.isStackable` read the stack's own
+    /// components: a stick patched with `minecraft:max_damage` and damaged
+    /// does not merge, while a damaged pickaxe patched `minecraft:unbreakable`
+    /// or with `minecraft:max_damage` removed merges again (its item default
+    /// durability alone would have kept it apart under the old approximation).
+    #[test]
+    fn inventory_add_merging_follows_the_stacks_own_durability_components() {
+        use horizon_core::nbt::Tag;
+        let root =
+            std::env::temp_dir().join(format!("horizon-menu-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("items.json"),
+            r#"{"minecraft:stick":{},"minecraft:diamond_pickaxe":{"minecraft:max_damage":1561}}"#,
+        )
+        .unwrap();
+        let items = Items::catalog(
+            &root,
+            &horizon_world::loot::PackOverlay::NONE,
+            &horizon_world::item_defaults::read(&root).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let patched = |item: &str, patch: &[(&str, Tag)]| {
+            let mut stack = ItemStack::new(item, 5);
+            stack.damage = 3;
+            for (id, value) in patch {
+                stack.data_mut().set_other(id, Some(value.clone()));
+            }
+            stack
+                .data_mut()
+                .set_other("minecraft:max_stack_size", Some(Tag::Int(16)));
+            stack
+        };
+        // A damaged, patched-durable stick: not stackable, so the incoming
+        // five take their own slot instead of merging into the existing five.
+        let durable_stick = patched("minecraft:stick", &[("minecraft:max_damage", Tag::Int(20))]);
+        let mut inventory = [const { None }; 41];
+        inventory[0] = Some(durable_stick.clone());
+        let mut incoming = durable_stick.clone();
+        assert!(super::inventory_add(
+            &mut inventory,
+            0,
+            false,
+            None,
+            &items,
+            &mut incoming
+        ));
+        assert_eq!(incoming.count, 0);
+        assert_eq!(inventory[0].as_ref().unwrap().count, 5);
+        assert_eq!(inventory[1].as_ref().unwrap().count, 5);
+        // Unbreakable, or max_damage removed: not damaged, so they merge.
+        for patch in [
+            &[("minecraft:unbreakable", Tag::Compound(Default::default()))][..],
+            &[("!minecraft:max_damage", Tag::Compound(Default::default()))][..],
+        ] {
+            let pickaxe = patched("minecraft:diamond_pickaxe", patch);
+            let mut inventory = [const { None }; 41];
+            inventory[0] = Some(pickaxe.clone());
+            let mut incoming = pickaxe;
+            assert!(super::inventory_add(
+                &mut inventory,
+                0,
+                false,
+                None,
+                &items,
+                &mut incoming
+            ));
+            assert_eq!(incoming.count, 0);
+            assert_eq!(inventory[0].as_ref().unwrap().count, 10);
+            assert!(inventory[1].is_none());
+        }
+    }
+
     #[test]
     fn swap_self_does_not_duplicate_and_container_slot_is_distinct() {
-        with_menu(Kind::Crafting, |env, menu| {
+        with_bare_menu(Kind::Crafting, |env, menu| {
             menu.set_player_item(0, stack("minecraft:stone", 8));
             menu.click(env, 37, 0, Input::Swap).unwrap();
             assert_eq!(menu.player_item(0).unwrap().count, 8);
@@ -3391,7 +3570,7 @@ pub(crate) mod tests {
                 .sum();
             assert_eq!(total, 8);
         });
-        with_menu(Kind::Chest(3), |env, menu| {
+        with_bare_menu(Kind::Chest(3), |env, menu| {
             menu.set_slot(env, 0, stack("minecraft:dirt", 2));
             menu.set_player_item(0, stack("minecraft:stone", 8));
             menu.click(env, 0, 0, Input::Swap).unwrap();
@@ -3404,7 +3583,7 @@ pub(crate) mod tests {
     /// part of the recipe book's craftable contents.
     #[test]
     fn a_crafters_grid_counts_for_the_recipe_book() {
-        with_menu(Kind::CrafterBlock, |env, menu| {
+        with_bare_menu(Kind::CrafterBlock, |env, menu| {
             menu.containers[MAIN][0] = Some(ItemStack::new("minecraft:oak_planks", 4));
             let stacked = menu.stacked_contents(env);
             let planks = crate::crafting::Ingredient::of(vec!["minecraft:oak_planks".to_owned()]);
@@ -3445,6 +3624,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         let mut fuel = ItemStack::new("minecraft:stone", 2);
         fuel.data_mut().set_loot_component(
@@ -3464,6 +3644,85 @@ pub(crate) mod tests {
         assert!(!menu.may_place(&env, 4, &ordinary));
         menu.set_slot(&env, 5, Some(ordinary));
         assert!(!menu.quick_move_landing(&env, 5).contains(&4));
+    }
+
+    /// `AbstractFurnaceMenu.isFuel` is `stack.has(COOKING_FUEL)`: a patched-in
+    /// component admits a non-fuel item to the fuel slot (and quick-move sends
+    /// it there), a patched-out one refuses a fuel item.
+    #[test]
+    fn furnace_fuel_slot_and_quick_move_use_stack_components() {
+        let root = std::env::temp_dir().join(format!("horizon-menu-fuel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        std::fs::write(
+            root.join("items.json"),
+            r#"{"minecraft:coal": {"minecraft:cooking_fuel": {"burn_time": 1600, "speed_multiplier": 1.0}}, "minecraft:stone": {}}"#,
+        )
+        .unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap_or_else(|e| {
+            panic!(
+                "prepared item defaults missing at {}: {e}",
+                root.join("items.json").display()
+            )
+        });
+        let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let recipes = Recipes::empty();
+        let brewing = Brewing::load(std::path::Path::new(""), &items, &PackOverlay::NONE);
+        let banners = Banners::default();
+        let station_recipes = crate::stations::StationRecipes::default();
+        let enchantments = crate::enchant::Enchantments::default();
+        let names = crate::creative::Names::default();
+        let env = Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: None,
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            can_equip: None,
+            known_recipes: None,
+            slot_rules: None,
+            item_names: None,
+        };
+        let mut menu = Menu::new(Kind::Furnace("smelting"));
+        menu.creative = false;
+        let mut added = ItemStack::new("minecraft:stone", 2);
+        added.data_mut().set_loot_component(
+            "minecraft:cooking_fuel",
+            &Some(
+                horizon_core::json_nbt::json_to_tag(
+                    &serde_json::json!({"burn_time": 20, "speed_multiplier": 1.0}),
+                )
+                .unwrap(),
+            ),
+        );
+        assert!(menu.may_place(&env, 1, &added));
+        menu.set_slot(&env, 30, Some(added));
+        assert_eq!(menu.quick_move_landing(&env, 30), vec![1]);
+        menu.set_slot(&env, 30, None);
+
+        let mut removed = ItemStack::new("minecraft:coal", 2);
+        removed.data_mut().set_other(
+            "!minecraft:cooking_fuel",
+            Some(horizon_core::nbt::Tag::Compound(Default::default())),
+        );
+        assert!(!menu.may_place(&env, 1, &removed));
+        menu.set_slot(&env, 30, Some(removed));
+        assert!(!menu.quick_move_landing(&env, 30).contains(&1));
+        menu.set_slot(&env, 30, None);
+
+        assert!(menu.may_place(&env, 1, &ItemStack::new("minecraft:coal", 1)));
+        assert!(!menu.may_place(&env, 1, &ItemStack::new("minecraft:stone", 1)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// MerchantResultSlot's removal tally and quick-craft check reset before onTake.
@@ -3495,6 +3754,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         for (input, payment) in [
             (Input::Pickup, 8),
@@ -3581,6 +3841,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         for input in [Input::Pickup, Input::QuickMove] {
             let offer = crate::merchant::MerchantOffer {
@@ -3618,6 +3879,7 @@ pub(crate) mod tests {
 
     /// The Mouse Tweaks wheel's targets: vanilla's routing of one item.
     #[test]
+    #[ignore = "daily"]
     fn quick_move_landing_routes_a_furnace_like_vanilla() {
         with_menu(Kind::Furnace("smelting"), |env, menu| {
             menu.creative = false;
@@ -3663,6 +3925,7 @@ pub(crate) mod tests {
     /// table's addition slot take, against the real recipes: with no mod
     /// an apple goes to none of them.
     #[test]
+    #[ignore = "daily"]
     fn mod_additions_to_the_property_sets_reach_every_reader() {
         let check = |added: bool| {
             with_menu(Kind::Furnace("smelting"), |env, menu| {
@@ -3672,7 +3935,12 @@ pub(crate) mod tests {
                 assert_eq!(to, if added { vec![0] } else { vec![3] });
                 let apple = stack("apple", 1).unwrap();
                 let root = resource_root();
-                let defaults = horizon_world::item_defaults::read(&root).unwrap();
+                let defaults = horizon_world::item_defaults::read(&root).unwrap_or_else(|e| {
+                    panic!(
+                        "prepared item defaults missing at {}: {e}",
+                        root.join("items.json").display()
+                    )
+                });
                 let stations = crate::stations::StationData::load(
                     &root,
                     env.items,
@@ -3774,7 +4042,7 @@ pub(crate) mod tests {
 
     /// A test `Env` with no vanilla data: the anvil's and grindstone's own
     /// results don't matter where the mods answer.
-    pub(super) fn bare_env(test: impl FnOnce(&Env)) {
+    pub(crate) fn bare_env(test: impl FnOnce(&Env)) {
         bare_env_in(&crate::test_resources::loop_context(LoopSide::Server), test)
     }
 
@@ -3815,6 +4083,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: Some(&rules),
+            item_names: None,
         });
     }
 
@@ -4062,7 +4331,7 @@ pub(crate) mod tests {
 
     #[test]
     fn quick_move_landing_never_fills_a_result() {
-        with_menu(Kind::Furnace("smelting"), |env, menu| {
+        with_bare_menu(Kind::Furnace("smelting"), |env, menu| {
             menu.creative = false;
             menu.set_slot(env, 2, stack("iron_ingot", 5));
             menu.set_slot(env, 30, stack("iron_ingot", 5));
@@ -4070,14 +4339,14 @@ pub(crate) mod tests {
             assert_eq!(menu.quick_move_landing(env, 30), [3]);
             assert_eq!(menu.slot(2).map(|s| s.count), Some(5));
         });
-        with_menu(Kind::Furnace("smelting"), |env, menu| {
+        with_bare_menu(Kind::Furnace("smelting"), |env, menu| {
             menu.creative = false;
             // The whole output moves: into the partial stack, then an empty slot.
             menu.set_slot(env, 2, stack("iron_ingot", 5));
             menu.set_slot(env, 20, stack("iron_ingot", 62));
             assert_eq!(menu.quick_move_landing(env, 2), [20, 38]);
         });
-        with_menu(Kind::Furnace("smelting"), |env, menu| {
+        with_bare_menu(Kind::Furnace("smelting"), |env, menu| {
             menu.creative = false;
             // A full inventory: the output stays, nothing to land on.
             menu.set_slot(env, 2, stack("iron_ingot", 5));
@@ -4089,6 +4358,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn quick_move_landing_routes_a_crafting_table_like_vanilla() {
         with_menu(Kind::Crafting, |env, menu| {
             menu.creative = false;
@@ -4109,6 +4379,7 @@ pub(crate) mod tests {
     /// listens: the inputs before the take used them and the stack taken.
     /// A shift-click records it too (`onQuickCraft`).
     #[test]
+    #[ignore = "daily"]
     fn taking_a_smithing_result_records_its_inputs() {
         for input in [Input::Pickup, Input::QuickMove] {
             with_menu(Kind::Smithing, |env, menu| {
@@ -4149,6 +4420,7 @@ pub(crate) mod tests {
     /// A crafting grid's result taken is recorded for `native_item_crafted`:
     /// the recipe the grid matched and the stack the player took.
     #[test]
+    #[ignore = "daily"]
     fn taking_a_crafting_result_records_the_crafted_stack() {
         with_menu(Kind::Crafting, |env, menu| {
             menu.creative = false;
@@ -4171,6 +4443,7 @@ pub(crate) mod tests {
     /// The inventory's own 2x2 grid is recorded as its 4 cells, the log in
     /// the cell it was in.
     #[test]
+    #[ignore = "daily"]
     fn an_inventory_craft_records_its_four_grid_cells() {
         with_menu(Kind::Inventory, |env, menu| {
             menu.creative = false;
@@ -4191,6 +4464,7 @@ pub(crate) mod tests {
     /// A shift-click that crafts three times records three takes, each with
     /// the grid as it was before that craft.
     #[test]
+    #[ignore = "daily"]
     fn a_shift_click_craft_records_each_batch_with_its_grid() {
         with_menu(Kind::Crafting, |env, menu| {
             menu.creative = false;
@@ -4209,6 +4483,7 @@ pub(crate) mod tests {
     /// `StonecutterMenu`'s `lastSoundTime`: a shift-click crafting a whole
     /// stack plays the take sound once, not once per item.
     #[test]
+    #[ignore = "daily"]
     fn a_stonecutter_shift_click_plays_the_take_sound_once() {
         with_menu(Kind::Stonecutter, |env, menu| {
             menu.creative = false;
@@ -4232,6 +4507,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn listener_safe_take_consumes_crafting_inputs() {
         with_menu(Kind::Crafting, |env, menu| {
             menu.creative = false;
@@ -4246,6 +4522,7 @@ pub(crate) mod tests {
                 container: MAIN,
                 container_slot: 0,
                 primary: true,
+                direction: mod_api::StackedOnOtherDirection::Event,
                 carried: CarriedAccess(&mut carried),
                 clicked: &mut view,
                 cancellation_result: false,
@@ -4270,19 +4547,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn menu_slot_view_set_replaces_slot_without_consuming_crafting_grid() {
+        with_menu(Kind::Crafting, |env, menu| {
+            menu.creative = false;
+            menu.set_slot(env, 1, stack("oak_log", 1));
+            menu.settle(env);
+            let mut view = MenuSlotView { menu, env, slot: 0 };
+            view.set(None);
+            assert!(menu.slot(0).is_none());
+            // Direct `set` does not run `on_take`, so the crafting grid and crafted log stay untouched.
+            assert_eq!(menu.slot(1).cloned(), stack("oak_log", 1));
+            assert!(menu.item_crafted.is_empty());
+        });
+    }
+
+    #[test]
     fn quick_move_landing_routes_plain_containers() {
         for (kind, size) in [
             (Kind::Hopper, 5),
             (Kind::Dispenser, 9),
             (Kind::Chest(3), 27),
         ] {
-            with_menu(kind, |env, menu| {
+            with_bare_menu(kind, |env, menu| {
                 menu.creative = false;
                 let hotbar = size + 27;
                 menu.set_slot(env, hotbar, stack("stone", 3));
                 assert_eq!(menu.quick_move_landing(env, hotbar), [0]);
             });
-            with_menu(kind, |env, menu| {
+            with_bare_menu(kind, |env, menu| {
                 menu.creative = false;
                 menu.set_slot(env, 0, stack("stone", 3));
                 assert_eq!(menu.quick_move_landing(env, 0), [size + 35]);
@@ -4291,6 +4583,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn takes_one_follows_the_slots_rules() {
         with_menu(Kind::Furnace("smelting"), |env, menu| {
             menu.creative = false;
@@ -4314,6 +4607,7 @@ pub(crate) mod tests {
     /// `HorseInventoryMenu`: a shift-click wears horse armour, then saddles,
     /// then fills the chest; the body slot takes only what the mount may wear.
     #[test]
+    #[ignore = "daily"]
     fn mount_menu_slots_take_what_the_mount_wears() {
         with_menu(Kind::Mount(5), |env, menu| {
             menu.creative = false;
@@ -4373,6 +4667,7 @@ pub(crate) mod tests {
     /// `onEquipItem` runs from the armour and off-hand slots' `setByPlayer`
     /// when the item changes: never from `Inventory.setItem` (a swap's source).
     #[test]
+    #[ignore = "daily"]
     fn armour_and_off_hand_slots_report_what_is_equipped() {
         with_menu(Kind::Inventory, |env, menu| {
             menu.creative = false;
@@ -4418,8 +4713,10 @@ pub(crate) mod tests {
             slots: 2,
             data_slots: 0,
             results: vec![],
+            inputs: vec![],
             links: None,
             crafting: None,
+            player_equipment: false,
         })));
         let stack = ItemStack::new("minecraft:stone", 1);
         bare_env(|env| {
@@ -4451,8 +4748,10 @@ pub(crate) mod tests {
             slots: 1,
             data_slots: 0,
             results: vec![],
+            inputs: vec![],
             links: None,
             crafting: None,
+            player_equipment: false,
         })));
         let mut menu = Menu::new(kind);
         menu.set_registry_id(Some("test:rules"));
@@ -4528,6 +4827,7 @@ pub(crate) mod tests {
                     container: MAIN,
                     container_slot: 0,
                     primary: true,
+                    direction: mod_api::StackedOnOtherDirection::Event,
                     carried: CarriedAccess(&mut carried),
                     clicked: &mut view,
                     cancellation_result: false,
@@ -4650,10 +4950,31 @@ pub(crate) mod tests {
             hit: "minecraft:block.stone.hit".into(),
             fall: "minecraft:block.stone.fall".into(),
         };
+        let sound_world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
+        let sound_registry = horizon_world::registry::BlockRegistry::from_facts_json(
+            br#"{"defaults":{"minecraft:air":0},"states":[["",true,false,"",{"id":"minecraft:air"}]]}"#.as_slice(),
+        )
+        .unwrap();
         let step = |context: &LoopContext, kind: &str, cause| {
+            let level = crate::block_sounds::SoundLevel {
+                loop_context: context,
+                world: &sound_world,
+                registry: &sound_registry,
+                facts: None,
+                fluid_tables: None,
+                behaviours: None,
+                biomes: None,
+                items: None,
+                block_registries: None,
+                enabled_features: None,
+                api_level: None,
+                dimension: horizon_core::dimension::Dimension::Overworld,
+                raining: false,
+                client_side: context.side() == LoopSide::Client,
+            };
             let mut sound = crate::block_sounds::own(&stone);
-            crate::block_sounds::native_sound_type(
-                context,
+            crate::native_client_hooks::sound_type_v2(
+                &level,
                 horizon_core::position::BlockPos::new(0, 0, 0),
                 horizon_world::registry::BlockStateId(0),
                 Some((1, kind)),
@@ -4801,8 +5122,10 @@ pub(crate) mod tests {
                 slots: 27,
                 data_slots: 0,
                 results: vec![],
+                inputs: vec![],
                 links: None,
                 crafting: None,
+                player_equipment: false,
             }));
         let still_valid = |context: &LoopContext,
                            mod_type: Option<&'static crate::containers::ModMenuType>,
@@ -4832,6 +5155,7 @@ pub(crate) mod tests {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: crate::lan::menu::asks_still_valid(mod_type, registry_id),
+                block_entity_generation: None,
             };
             menu.still_valid(context, &world, &guest)
         };
@@ -4920,6 +5244,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         // Both a pick-up onto the cursor and a shift-click into the inventory.
         for input in [Input::Pickup, Input::QuickMove] {
@@ -4941,6 +5266,7 @@ pub(crate) mod tests {
             // The take waits for the mods, and the click moved the result.
             let craft = menu.anvil_craft.take().expect("the take is deferred");
             assert_eq!(craft.output, before.2.clone().unwrap());
+            assert_eq!(craft.xp_cost, 3);
             assert_eq!(menu.slot(2), None);
             assert_eq!(menu.data[0], 3);
             menu.anvil_craft = Some(craft);
@@ -4961,6 +5287,66 @@ pub(crate) mod tests {
         }
     }
 
+    /// Taking an anvil result with `anvil_hook` enabled captures the menu's
+    /// experience level cost before `anvil_take` clears `data[0]`, so both
+    /// `anvil_craft_pre` and `anvil_craft_post` see the same pre-take `xp_cost`.
+    #[test]
+    fn an_anvil_craft_captures_xp_cost_before_take_clears_it() {
+        let root = std::env::temp_dir().join(format!("horizon-anvil-cost-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let items = Items::for_tests(Default::default());
+        let recipes = Recipes::load(
+            &root,
+            &items,
+            &PackOverlay::NONE,
+            &crate::test_resources::server_load(),
+        )
+        .unwrap();
+        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
+        let _ = std::fs::remove_dir_all(&root);
+        let (banners, station_recipes) = (Banners::default(), Default::default());
+        let (enchantments, names) = (Default::default(), Default::default());
+        let env = &Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: None,
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            can_equip: None,
+            known_recipes: None,
+            slot_rules: None,
+            item_names: None,
+        };
+        let mut menu = Menu::new(Kind::Anvil);
+        menu.creative = false;
+        menu.levels = 20;
+        menu.anvil_hook = true;
+        menu.set_slot(env, 0, stack("iron_sword", 1));
+        menu.set_slot(env, 1, stack("iron_ingot", 2));
+        menu.set_slot(env, 2, stack("iron_sword", 1));
+        menu.data[0] = 7;
+
+        menu.click(env, 2, 0, Input::Pickup).unwrap();
+        let craft = menu.anvil_craft.take().expect("the take is deferred");
+        assert_eq!(craft.xp_cost, 7);
+        assert_eq!(menu.data[0], 7);
+
+        menu.anvil_take(env);
+        assert_eq!(menu.data[0], 0);
+        assert_eq!(menu.level_change, -7);
+        assert_eq!(craft.xp_cost, 7);
+    }
+
     /// A mod menu type: three slots, then a result (slot 3).
     fn mod_menu() -> Kind {
         Kind::Mod(Box::leak(Box::new(crate::containers::ModMenuType {
@@ -4968,8 +5354,10 @@ pub(crate) mod tests {
             slots: 4,
             data_slots: 0,
             results: vec![3],
+            inputs: vec![],
             links: None,
             crafting: None,
+            player_equipment: false,
         })))
     }
 
@@ -5012,6 +5400,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         let menu = &mut Menu::new(mod_menu());
         {
@@ -5067,6 +5456,293 @@ pub(crate) mod tests {
         }
     }
 
+    fn equippable_stack(item: &str, count: u32, slot: &str) -> ItemStack {
+        let mut s = ItemStack::new(item, count);
+        s.data_mut().set_other(
+            "minecraft:equippable",
+            Some(horizon_core::nbt::Tag::compound([(
+                "slot",
+                horizon_core::nbt::Tag::String(slot.into()),
+            )])),
+        );
+        s
+    }
+
+    fn mod_equipment_kind(player_equipment: bool) -> Kind {
+        Kind::Mod(Box::leak(Box::new(crate::containers::ModMenuType {
+            id: "test:charger",
+            slots: 2,
+            data_slots: 0,
+            results: vec![],
+            inputs: vec![],
+            links: None,
+            crafting: None,
+            player_equipment,
+        })))
+    }
+
+    #[test]
+    fn a_mod_menus_equipment_slots_are_the_players_armour_and_off_hand() {
+        let root = std::env::temp_dir().join(format!("horizon-mod-equip-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let items = Items::for_tests(Default::default());
+        let recipes = Recipes::load(
+            &root,
+            &items,
+            &PackOverlay::NONE,
+            &crate::test_resources::server_load(),
+        )
+        .unwrap();
+        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
+        let _ = std::fs::remove_dir_all(&root);
+        let (banners, station_recipes) = (Banners::default(), Default::default());
+        let (enchantments, names) = (Default::default(), Default::default());
+        let env = &Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: None,
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            can_equip: None,
+            known_recipes: None,
+            slot_rules: None,
+            item_names: None,
+        };
+        let plain = Menu::new(mod_equipment_kind(false));
+        assert_eq!(plain.slot_count(), 38);
+
+        let mut menu = Menu::new(mod_equipment_kind(true));
+        menu.creative = false;
+        assert_eq!(menu.slot_count(), 43);
+
+        // Slot 38 (head) rejects non-head items and accepts at most one helmet.
+        menu.carried = Some(ItemStack::new("minecraft:stone", 4));
+        menu.click(env, 38, 0, Input::Pickup).unwrap();
+        assert_eq!(menu.slot(38), None);
+        assert_eq!(menu.carried.as_ref().map(|s| s.count), Some(4));
+
+        menu.carried = Some(equippable_stack("minecraft:iron_helmet", 2, "head"));
+        menu.click(env, 38, 0, Input::Pickup).unwrap();
+        assert_eq!(
+            menu.slot(38).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:iron_helmet", 1))
+        );
+        assert_eq!(
+            menu.player_item(39).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:iron_helmet", 1))
+        );
+        assert_eq!(menu.carried.as_ref().map(|s| s.count), Some(1));
+
+        // Slot 42 (off-hand) holds a full stack and writes Inventory 40.
+        menu.carried = Some(ItemStack::new("minecraft:torch", 16));
+        menu.click(env, 42, 0, Input::Pickup).unwrap();
+        assert_eq!(
+            menu.player_item(40).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:torch", 16))
+        );
+        assert_eq!(menu.carried, None);
+
+        // The appended player slots are never the block's contents: exports
+        // stop at the declared container count, and loading container items
+        // cannot overwrite the armour or off-hand.
+        assert_eq!(menu.container_items().len(), 2);
+        assert!(menu.container_items().iter().all(Option::is_none));
+        menu.load_container(
+            env,
+            &[
+                Some(ItemStack::new("minecraft:stone", 3)),
+                Some(ItemStack::new("minecraft:dirt", 5)),
+                Some(ItemStack::new("minecraft:sand", 7)),
+            ],
+        );
+        assert_eq!(menu.container_items().len(), 2);
+        assert_eq!(
+            menu.slot(0).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:stone", 3))
+        );
+        assert_eq!(
+            menu.slot(38).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:iron_helmet", 1))
+        );
+        assert_eq!(
+            menu.player_item(40).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:torch", 16))
+        );
+        assert_eq!(menu.player_item(9), None);
+    }
+
+    #[test]
+    fn a_shift_click_in_a_mod_menu_fills_the_container_then_the_equipment() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-mod-equip-quick-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let items = Items::for_tests(Default::default());
+        let recipes = Recipes::load(
+            &root,
+            &items,
+            &PackOverlay::NONE,
+            &crate::test_resources::server_load(),
+        )
+        .unwrap();
+        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
+        let _ = std::fs::remove_dir_all(&root);
+        let (banners, station_recipes) = (Banners::default(), Default::default());
+        let (enchantments, names) = (Default::default(), Default::default());
+        let env = &Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: None,
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            can_equip: None,
+            known_recipes: None,
+            slot_rules: None,
+            item_names: None,
+        };
+        let mut menu = Menu::new(mod_equipment_kind(true));
+        menu.creative = false;
+        // Fill container slots 0 and 1 so container refuses new items.
+        menu.put(env, 0, Some(ItemStack::new("minecraft:cobblestone", 64)));
+        menu.put(env, 1, Some(ItemStack::new("minecraft:cobblestone", 64)));
+        menu.equipped.clear();
+
+        // Shift-click helmet from inventory slot 2 (Inventory 9) -> equips to head (slot 38).
+        menu.set_player_item(
+            9,
+            Some(equippable_stack("minecraft:diamond_helmet", 1, "head")),
+        );
+        menu.click(env, 2, 0, Input::QuickMove).unwrap();
+        assert_eq!(menu.slot(2), None);
+        assert_eq!(
+            menu.slot(38).map(|s| &*s.item),
+            Some("minecraft:diamond_helmet")
+        );
+        assert!(menu.equipped.iter().any(|(slot, _)| *slot == "head"));
+
+        // Occupied head slot refuses a second helmet.
+        menu.set_player_item(
+            9,
+            Some(equippable_stack("minecraft:iron_helmet", 1, "head")),
+        );
+        menu.click(env, 2, 0, Input::QuickMove).unwrap();
+        assert_eq!(
+            menu.slot(2).map(|s| &*s.item),
+            Some("minecraft:iron_helmet")
+        );
+
+        // Shift-click off-hand equippable item -> goes to empty off-hand (slot 42).
+        menu.set_player_item(10, Some(equippable_stack("minecraft:shield", 1, "offhand")));
+        menu.click(env, 3, 0, Input::QuickMove).unwrap();
+        assert_eq!(menu.slot(3), None);
+        assert_eq!(menu.slot(42).map(|s| &*s.item), Some("minecraft:shield"));
+
+        // Shift-click from head slot (38) returns the helmet to the inventory.
+        menu.click(env, 38, 0, Input::QuickMove).unwrap();
+        assert_eq!(menu.slot(38), None);
+        assert_eq!(
+            menu.player_item(10).map(|s| &*s.item),
+            Some("minecraft:diamond_helmet")
+        );
+
+        // Without `player_equipment`, a full container does not equip anything.
+        let mut plain = Menu::new(mod_equipment_kind(false));
+        plain.creative = false;
+        plain.put(env, 0, Some(ItemStack::new("minecraft:cobblestone", 64)));
+        plain.put(env, 1, Some(ItemStack::new("minecraft:cobblestone", 64)));
+        plain.set_player_item(
+            9,
+            Some(equippable_stack("minecraft:diamond_helmet", 1, "head")),
+        );
+        plain.click(env, 2, 0, Input::QuickMove).unwrap();
+        assert_eq!(
+            plain.slot(2).map(|s| &*s.item),
+            Some("minecraft:diamond_helmet")
+        );
+        assert_eq!(plain.player_item(39), None);
+    }
+
+    #[test]
+    fn a_mod_menus_armour_slot_keeps_cursed_armour_on_outside_creative() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-mod-equip-curse-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let items = Items::for_tests(Default::default());
+        let recipes = Recipes::load(
+            &root,
+            &items,
+            &PackOverlay::NONE,
+            &crate::test_resources::server_load(),
+        )
+        .unwrap();
+        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
+        let _ = std::fs::remove_dir_all(&root);
+        let (banners, station_recipes) = (Banners::default(), Default::default());
+        let definition = serde_json::json!({"effects":{"minecraft:prevent_armor_change":{}}});
+        let enchantments = horizon_items::enchant::Enchantments::default()
+            .with_entries([("minecraft:binding_curse", &definition)])
+            .unwrap()
+            .unwrap();
+        let names = Default::default();
+        let env = &Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: None,
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            can_equip: None,
+            known_recipes: None,
+            slot_rules: None,
+            item_names: None,
+        };
+        let mut chest = equippable_stack("minecraft:iron_chestplate", 1, "chest");
+        chest.set_crafting_enchantments(vec![("minecraft:binding_curse".into(), 1)]);
+
+        let mut menu = Menu::new(mod_equipment_kind(true));
+        menu.creative = false;
+        menu.set_player_item(38, Some(chest));
+
+        // Survival pickup and shift-click both keep cursed armour on.
+        menu.click(env, 39, 0, Input::Pickup).unwrap();
+        assert!(menu.slot(39).is_some() && menu.carried.is_none());
+        menu.click(env, 39, 0, Input::QuickMove).unwrap();
+        assert!(menu.slot(39).is_some());
+
+        // Creative mode lets the player remove it.
+        menu.creative = true;
+        menu.click(env, 39, 0, Input::Pickup).unwrap();
+        assert!(menu.slot(39).is_none() && menu.carried.is_some());
+    }
+
     /// A mod menu type laid out as `CraftingMenu`: the result in slot 0, the
     /// grid in 1 to 9, as many container slots as the table's.
     pub(crate) fn mod_crafting_table() -> Kind {
@@ -5075,12 +5751,14 @@ pub(crate) mod tests {
             slots: 10,
             data_slots: 0,
             results: vec![],
+            inputs: vec![],
             links: None,
             crafting: Some(crate::containers::ModCrafting {
                 grid: 1,
                 size: 3,
                 result: 0,
             }),
+            player_equipment: false,
         })))
     }
 
@@ -5108,6 +5786,7 @@ pub(crate) mod tests {
     /// vanilla): the same clicks on both leave the same slots, cursor, drops
     /// and crafted recipes, remainders and shift-crafting included.
     #[test]
+    #[ignore = "daily"]
     fn a_mod_crafting_grid_crafts_as_the_crafting_table() {
         type Step = (&'static [(usize, &'static str, u32)], i32, i32, Input);
         let steps: [Step; 7] = [
@@ -5183,6 +5862,7 @@ pub(crate) mod tests {
     /// hold, the inventory gives first, then the sources in order, and a
     /// refused transfer leaves them as they were.
     #[test]
+    #[ignore = "daily"]
     fn recipe_placement_takes_from_the_sources_after_the_inventory() {
         with_menu(Kind::Crafting, |env, table| {
             let station = &mut Menu::new(mod_crafting_table());
@@ -5219,6 +5899,7 @@ pub(crate) mod tests {
     /// its slots shows what they craft, and the slots it keeps leave the
     /// result out.
     #[test]
+    #[ignore = "daily"]
     fn a_mod_crafting_result_is_the_menus_own() {
         with_menu(mod_crafting_table(), |env, menu| {
             let mut items = vec![None; 10];
@@ -5234,7 +5915,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_quick_craft_drag_previews_each_slot_and_the_rest_in_hand() {
-        with_menu(Kind::Inventory, |env, menu| {
+        with_bare_menu(Kind::Inventory, |env, menu| {
             // 9 + 36 player slots: 9 is the first main inventory slot.
             menu.set_slot(env, 10, stack("stone", 60));
             menu.set_slot(env, 11, stack("dirt", 1));
@@ -5304,7 +5985,7 @@ pub(crate) mod tests {
     /// answers.
     #[test]
     fn a_chest_quick_move_keeps_the_next_one_working() {
-        with_menu(Kind::Chest(6), |env, menu| {
+        with_bare_menu(Kind::Chest(6), |env, menu| {
             menu.creative = false;
             // The hotbar holds two stacks; the chest is empty.
             menu.set_slot(env, 81, stack("cobblestone", 64));
@@ -5329,7 +6010,7 @@ pub(crate) mod tests {
     /// quick move during it only ends the drag (`doClick`'s resetQuickCraft).
     #[test]
     fn a_quick_move_during_a_drag_only_ends_it() {
-        with_menu(Kind::Chest(3), |env, menu| {
+        with_bare_menu(Kind::Chest(3), |env, menu| {
             menu.creative = false;
             menu.set_slot(env, 27, stack("dirt", 10));
             menu.carried = stack("cobblestone", 64);
@@ -5370,7 +6051,7 @@ pub(crate) mod tests {
         );
         // ... and the hotbar slot keeps it: it is not the uncraftable
         // potion, which is a `minecraft:potion` with no contents at all.
-        with_menu(Kind::ItemPicker, |env, menu| {
+        with_bare_menu(Kind::ItemPicker, |env, menu| {
             menu.carried = carried;
             menu.click(env, 45, 0, Input::Pickup).unwrap();
             let in_hand = menu.slot(45).expect("the hotbar slot");
@@ -5424,6 +6105,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
 
         let mut menu = Menu::new(Kind::Inventory);
@@ -5481,6 +6163,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: Some(&known),
             slot_rules: None,
+            item_names: None,
         };
 
         let mut menu = Menu::new(Kind::Inventory);
@@ -5538,6 +6221,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: Some(&known),
             slot_rules: None,
+            item_names: None,
         };
 
         let mut menu = Menu::new(Kind::Inventory);
@@ -5617,6 +6301,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: Some(&known),
             slot_rules: None,
+            item_names: None,
         };
 
         let mut menu = Menu::new(Kind::Inventory);
@@ -5678,6 +6363,7 @@ pub(crate) mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         let potion = ItemStack::new("minecraft:potion", 1);
         let mut seen = Vec::new();

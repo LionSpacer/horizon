@@ -8,8 +8,10 @@ use horizon_client_core::{
 };
 use horizon_items::{banner_layer::BannerLayer, items::ItemStack};
 mod mod_models;
+mod published_shapes;
 pub use mod_api::item::containers::{ModContainer, ModEnergyBuffer, ModFluidTanks};
 pub use mod_models::{ModBlockEntity, ModBlockEntityFields, ModRevision};
+pub use published_shapes::{MAX_BOXES, PublishedShapes, SHAPES_KEY, ShapesRefusal};
 use std::{collections::HashMap, sync::Arc};
 use {
     horizon_core::nbt::{Compound, Tag},
@@ -213,6 +215,10 @@ pub struct SkullSkin {
     /// `PlayerSkin.Patch.body`: the profile's `texture`, a resource pack
     /// texture drawn instead of any skin.
     pub texture: Option<String>,
+    /// `PlayerSkin.Patch.model` decoded beside the texture (`slim` is
+    /// `Some(true)`, `wide` `Some(false)`); a malformed model drops only
+    /// itself, as every patch field drops individually in vanilla.
+    pub slim: Option<bool>,
     pub fallback: &'static str,
 }
 /// `Either<String, UUID>`: the key a `Dynamic` `ResolvableProfile` resolves

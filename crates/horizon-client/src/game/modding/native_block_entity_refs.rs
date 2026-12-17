@@ -73,7 +73,7 @@ impl Game<'_> {
         min: [i32; 3],
         max: [i32; 3],
     ) -> Option<Vec<mod_api::BlockEntityAt>> {
-        let world = self.native_level_world(level)?;
+        let world = self.native_level_read_world(level)?;
         if (0..3).any(|axis| min[axis] >= max[axis]) {
             return None;
         }
@@ -142,8 +142,8 @@ impl Game<'_> {
         }
         let key = (pos[0], pos[1], pos[2]);
         self.journal_remove_block_entity(key);
-        self.hoppers.remove(&key);
-        self.world.block_names.remove(&key);
+        self.hoppers.remove(&self.world.block_entities.stored(key));
+        self.world.set_block_name(key, None);
         self.world.forget_block_entity_source(key);
         self.be_anims.gateway_servers.remove(&pos);
         true
@@ -432,7 +432,7 @@ impl Game<'_> {
         slot: u32,
         stack: Option<ItemStack>,
     ) -> Result<bool, BlockEntityItemError> {
-        if !self.transaction_holds(tx) {
+        if !self.transaction_holds(tx) || !self.transaction_open_here() {
             return Ok(false);
         }
         let key = self
@@ -461,9 +461,11 @@ impl Game<'_> {
         if block_entity.items.get(index).and_then(Option::as_ref) == stack.as_ref() {
             return Ok(false);
         }
+        let in_place = index < block_entity.items.len();
+        self.journal_chunk_mark((key.0 >> 4, key.2 >> 4));
         // A slot of a list already its full length: the journal keeps that slot, not the
         // entity's whole saved data. A list still to grow is kept whole, length and all.
-        if index < block_entity.items.len() {
+        if in_place {
             self.journal_block_entity_slot(key, index);
             self.edit_mod_block_entity(key, |block_entity| block_entity.items[index] = stack);
             return Ok(true);
@@ -553,11 +555,108 @@ impl Game<'_> {
         }
         self.block_entity_updated(key);
         if block == horizon_client::block_entity_types::WATER_CAULDRON {
-            self.after_commit(super::transactions::After::Changed(key));
+            self.after_commit_here(super::transactions::After::Changed(key));
         } else {
             self.container_changed(key);
         }
         Ok(true)
+    }
+
+    /// `BlockEntityRef::set_shapes`: publish the outline and collision of a block declaring
+    /// `shapes_from_block_entity` (None: back to its declared shapes). Checked, never clamped;
+    /// journaled, so an abort puts the old shapes back. A change goes to clients with the block
+    /// entity's update and updates the neighbours.
+    pub(super) fn block_entity_set_shapes(
+        &mut self,
+        entity: BlockEntityRef,
+        shapes: Option<mod_api::BlockEntityShapes>,
+    ) -> Result<bool, mod_api::BlockEntityShapesError> {
+        use horizon_client::containers::{MAX_BOXES, PublishedShapes, ShapesRefusal};
+        use mod_api::BlockEntityShapesError as E;
+        // Out for its own tick, the entity takes them when the tick puts it back.
+        let (key, ticking) = match self.native_block_entity_write_key(entity) {
+            Some(key) => (key, false),
+            None => (self.tick_shapes_target(entity).ok_or(E::Stale)?, true),
+        };
+        let state = self.world.block(key.0, key.1, key.2);
+        if !ticking && self.mod_block_entity_write_target(key).is_none()
+            || !self.res.collision().has_block_entity_shapes(state)
+        {
+            return Err(E::NotDeclared);
+        }
+        // The same boxes again change nothing: answered before any shape is built.
+        let current = if ticking {
+            self.tick_shapes_current()
+        } else {
+            self.mod_block_entity_write_target(key)
+                .and_then(ModBlockEntity::shapes)
+        };
+        let same = match (&shapes, current) {
+            (None, None) => true,
+            (Some(new), Some(current)) => current.same_boxes(&new.outline, &new.collision),
+            _ => false,
+        };
+        if same {
+            return Ok(false);
+        }
+        let shapes = match shapes {
+            None => None,
+            Some(shapes) => Some(std::sync::Arc::new(
+                PublishedShapes::new(shapes.outline, shapes.collision).map_err(|r| match r {
+                    ShapesRefusal::TooManyBoxes { collision, count } => E::TooManyBoxes {
+                        collision,
+                        count: count as u64,
+                        limit: MAX_BOXES as u64,
+                    },
+                    ShapesRefusal::NotFinite { collision, index } => E::NotFinite {
+                        collision,
+                        index: index as u64,
+                    },
+                    ShapesRefusal::InvertedBox { collision, index } => E::InvertedBox {
+                        collision,
+                        index: index as u64,
+                    },
+                    ShapesRefusal::Unbuildable => E::Unbuildable,
+                })?,
+            )),
+        };
+        if cfg!(debug_assertions)
+            && let Some(published) = &shapes
+            && published.collision_out_of_reach()
+        {
+            warn_once_out_of_reach(self.pack.assets.registry.state(state).map(|s| &*s.name));
+        }
+        if ticking {
+            self.tick_shapes_stage(shapes);
+        } else {
+            self.publish_block_entity_shapes(key, shapes);
+        }
+        Ok(true)
+    }
+
+    /// Puts checked `shapes` on the mod block entity at `key`: journaled, so an abort puts the
+    /// old ones back; the block entity's update goes out and the neighbours hear of it.
+    pub(super) fn publish_block_entity_shapes(
+        &mut self,
+        key: (i32, i32, i32),
+        shapes: Option<std::sync::Arc<horizon_client::containers::PublishedShapes>>,
+    ) {
+        let state = self.world.block(key.0, key.1, key.2);
+        self.write_mod_block_entity(key, |block_entity| {
+            block_entity.set_shapes(shapes);
+        });
+        self.block_entity_updated(key);
+        let at = horizon_core::position::BlockPos::new(key.0, key.1, key.2);
+        self.with_level(|b, level, ticks| {
+            b.neighbour_update(
+                level,
+                ticks,
+                at,
+                b.block(state),
+                horizon_core::neighbour_update::NeighbourUpdate::Neighbours,
+            )
+        });
+        let _ = self.process_level_events();
     }
 
     /// `BlockEntity.setChanged`: notify at once, including inside a transaction. An abort
@@ -582,7 +681,7 @@ impl Game<'_> {
         let [x, y, z] = entity.fields().position;
         match block_entity {
             BlockEntity::Banner(banner) => banner.name.as_ref().map(tag_name),
-            _ => world.block_names.get(&(x, y, z)).map(tag_name),
+            _ => world.block_name((x, y, z)).map(tag_name),
         }
     }
 
@@ -619,9 +718,9 @@ impl Game<'_> {
                     && g.dimension == level.dimension_id()
                     && g.menu.as_ref().is_some_and(|m| menu_holds(m, key))
             })
-            .filter_map(|g| {
-                let id = u32::try_from(g.entity_id).ok()?;
-                Some(player_ref(mod_api::EntityRef::new(epoch, id), g.uuid))
+            .map(|g| {
+                let id = super::wire_entity_id_to_u32(g.entity_id);
+                player_ref(mod_api::EntityRef::new(epoch, id), g.uuid)
             })
             .collect();
         if self.level_in_place(level)
@@ -664,10 +763,8 @@ impl Game<'_> {
                 banner.name = name.map(|name| Tag::String(name.into()))
             }
             _ => {
-                match name {
-                    Some(name) => self.world.block_names.insert(key, Tag::String(name.into())),
-                    None => self.world.block_names.remove(&key),
-                };
+                self.world
+                    .set_block_name(key, name.map(|name| Tag::String(name.into())));
             }
         }
         self.block_entity_updated(key);
@@ -689,7 +786,7 @@ fn save_with_metadata(
     let Tag::Compound(mut data) = tag else {
         return None;
     };
-    if let Some(name) = world.block_names.get(&pos) {
+    if let Some(name) = world.block_name(pos) {
         data.insert("CustomName".into(), name.clone());
     }
     Some(data)
@@ -764,6 +861,24 @@ fn menu_holds(menu: &Menu, key: (i32, i32, i32)) -> bool {
     }
 }
 
+/// Debug builds: warn once per block that published a box beyond one block of its cell, where
+/// collision never finds it.
+fn warn_once_out_of_reach(block: Option<&str>) {
+    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let block = block.unwrap_or("?");
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !warned.iter().any(|b| b == block) {
+        warned.push(block.to_owned());
+        log::warn!(
+            "{block}: a published collision box reaches more than one block out of its cell, or \
+             past an edge or a corner of it; collision finds a box only one block out through a \
+             face, as vanilla's does a fence's"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,7 +902,20 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn retained_handles_reject_replacements_and_rollback_restores_identity() {
-        use super::super::native_entity_refs::tests::with_game;
+        use super::super::native_entity_refs::tests::{run_fresh_cases, with_game};
+        use horizon_client::block_entity_types::{self, BlockEntityTypes};
+        if run_fresh_cases(
+            "game::native_block_entity_refs::tests::retained_handles_reject_replacements_and_rollback_restores_identity",
+            "HORIZON_RETAINED_BE_HANDLE_CHILD",
+            &["holder"],
+        ) {
+            return;
+        }
+        block_entity_types::install(BlockEntityTypes::new(
+            [("minecraft:air".into(), "test:holder".into())].into(),
+            vec!["test:holder".into()],
+        ))
+        .unwrap();
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world
@@ -1602,10 +1730,10 @@ mod tests {
             let styled = "{text:\"Styled\",color:\"aqua\",extra:[{text:\" chest\",bold:1b}]}";
             let name = Tag::Compound(compound(styled));
             assert!(game.load_block_entity_nbt([0, 64, 0], &format!("{{CustomName:{styled}}}")));
-            assert_eq!(game.world.block_names.get(&(0, 64, 0)), Some(&name));
+            assert_eq!(game.world.block_name((0, 64, 0)), Some(&name));
             assert!(chest.merge_data(game, compound(stick)).unwrap());
             assert_eq!(slot3(game), Some(3));
-            assert_eq!(game.world.block_names.get(&(0, 64, 0)), Some(&name));
+            assert_eq!(game.world.block_name((0, 64, 0)), Some(&name));
             assert_eq!(
                 chest.data(game).unwrap().get(&"CustomName".into()),
                 Some(&name)

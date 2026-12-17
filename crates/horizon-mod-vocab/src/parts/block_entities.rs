@@ -48,6 +48,19 @@ pub(crate) fn resolved_block_entity_types()
     installed().map_or(&EMPTY, |installed| &installed.resolved_block_entity_types)
 }
 
+/// Whether the block entity parts attached to block `block` subscribe to `hook`, read from the
+/// live parts table each call: after a reload resolves a new table the answer follows it, with
+/// no cached set to refresh. The game asks per block entity per frame, so a block with no part
+/// for the hook skips the work that leads to it.
+pub fn block_entity_listens(hook: HookId, block: &str) -> bool {
+    if !has_part_hook(hook) {
+        return false;
+    }
+    parts(hook, "block entity routing")
+        .for_hook(hook)
+        .is_some_and(|table| !table.block_entity(|| Some(block)).is_empty())
+}
+
 impl HookParts {
     pub(crate) fn block_entity<'k>(
         &self,
@@ -155,6 +168,18 @@ impl dyn Registrar + '_ {
     ) -> Result<(), crate::BlockEntityPartError> {
         self.attach_block_entity_part(kind, type_name::<P>(), Arc::new(part))
     }
+    /// Attach `part` to block `block` for the block entity hooks asked by block,
+    /// such as `block_entity_tick_post`: the vanilla block entities already in the
+    /// world (a furnace, a hopper, a spawner) are reached by their blocks, since
+    /// `block_entity_part` takes only a mod's own type. `block` may be any block
+    /// (`minecraft:hopper`); a part on a block without a block entity is never asked.
+    pub fn block_entity_part_on_block<P: BlockEntityPart>(
+        &mut self,
+        block: crate::BlockKey,
+        part: P,
+    ) {
+        self.attach_block_entity_part_on_block(block, type_name::<P>(), Arc::new(part));
+    }
     /// [`Self::block_entity_part`] for a Part with typed state (`BlockEntityPartState`):
     /// each block entity of type `kind` keeps one `P::Data`, under `P::DATA`. Refused, and
     /// reported as the mod's registration refusal, when `P::DATA` syncs, copies on death,
@@ -235,6 +260,15 @@ pub trait BlockEntitiesRegistrar {
         kind: &'static str,
         part: Arc<dyn BlockEntityPart>,
     ) -> Result<(), crate::BlockEntityPartError>;
+
+    /// Attach `part`, of kind `kind`, to block `block` for the block entity hooks asked by
+    /// block. Mods reach it through `block_entity_part_on_block`.
+    fn attach_block_entity_part_on_block(
+        &mut self,
+        block: crate::BlockKey,
+        kind: &'static str,
+        part: Arc<dyn BlockEntityPart>,
+    );
 
     /// Record the state declaration of Part `part`, or refuse it (as the mod's registration
     /// refusal too): see `PartStateDeclaration::check`, and a key outside this mod's

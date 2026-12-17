@@ -150,8 +150,8 @@ pub enum Screen {
         title: DisconnectTitle,
         /// The server's or a mod's reason, rendered in the player's language when drawn.
         reason: Text,
-        /// Auto-reconnect's next attempt, until it is cancelled.
-        retry: Option<crate::reconnect::Retry>,
+        /// The next attempt a hook planned (`last_server`), until it is cancelled.
+        retry: Option<horizon_hooks::Reconnect>,
         /// Wrapped reason lines, set by the last draw; the buttons sit below them.
         lines: std::cell::Cell<usize>,
         /// Where Back leads and what it reads (`DisconnectedScreen.parent` and `buttonText`).
@@ -283,6 +283,9 @@ pub enum Outcome {
     Connect {
         address: String,
         lan: bool,
+        /// The joined saved row's name (`None` for a direct, friend or LAN join):
+        /// the row the server's resource-pack answer is saved to.
+        server_name: Option<String>,
     },
     /// Another multiplayer screen (`Minecraft.setScreen`): the title opens it
     /// through `Title::set_mode`, so a mod's `screen_opening` answer is heard
@@ -519,18 +522,54 @@ fn save_icon(file: &Path, address: &str, icon: Option<String>) {
     }
 }
 
-/// `ClientPacketListener.handleServerData`: a valid icon the joined server
-/// sends replaces the one its list entries keep.
-pub fn save_server_icon(saves: &Path, address: &str, png: &[u8]) {
-    if valid_icon(png) {
-        save_icon(&servers_file(saves), address, Some(crate::lan::base64(png)));
+/// `ServerList.saveSingleServer`, behind `handleServerData`: the joined
+/// server's entry — the first shown entry whose name and address match the
+/// joined row's (`ServerList.set`), else the first hidden one — takes the
+/// packet's icon when `ServerData.validateIcon` keeps it. Vanilla maps the
+/// packet's icon bytes through `validateIcon` with `Optional.map`, whose
+/// result is empty when validation returns null, so an icon validation
+/// refuses (like a packet with no icon) leaves the stored one untouched.
+/// `server_name` is the joined row's name; without
+/// one (a direct join) the address alone matches, as the pack setting's
+/// save does. The packet's MOTD is not saved: `ServerData.write` keeps no
+/// MOTD in `servers.dat`.
+pub fn save_server_icon(
+    saves: &Path,
+    address: &str,
+    server_name: Option<&str>,
+    png: Option<&[u8]>,
+) {
+    let Some(icon) = png.and_then(|png| valid_icon(png).then(|| crate::lan::base64(png))) else {
+        return;
+    };
+    let file = servers_file(saves);
+    let _guard = servers::lock();
+    let (mut shown, mut hidden) = servers::load_all(&file);
+    let matches = |entry: &ServerEntry| {
+        entry.ip == address && server_name.is_none_or(|name| entry.name == name)
+    };
+    let entry = match shown.iter_mut().find(|e| matches(e)) {
+        Some(entry) => entry,
+        None => match hidden.iter_mut().find(|e| matches(e)) {
+            Some(entry) => entry,
+            None => return,
+        },
+    };
+    if entry.icon.as_deref() != Some(icon.as_str()) {
+        entry.icon = Some(icon);
+        let _ = servers::save_all(&file, &shown, &hidden);
     }
 }
 
-/// The address and kind of list row `index`: saved servers, then discovered LAN games.
-fn entry_address(servers: &[ServerEntry], lan: &Scanner, index: usize) -> Option<(String, bool)> {
+/// The address, kind and saved name of list row `index`: saved servers, then
+/// discovered LAN games (which have no saved row to answer for).
+fn entry_address(
+    servers: &[ServerEntry],
+    lan: &Scanner,
+    index: usize,
+) -> Option<(String, bool, Option<String>)> {
     match servers.get(index) {
-        Some(s) => Some((s.ip.clone(), false)),
+        Some(s) => Some((s.ip.clone(), false, Some(s.name.clone()))),
         None => lan
             .games()
             .into_iter()
@@ -538,7 +577,7 @@ fn entry_address(servers: &[ServerEntry], lan: &Scanner, index: usize) -> Option
             // A LAN game joins its sender's IP and announced port, never the
             // listed text as a host name. One that names no port passes its
             // listed text, which the LAN connection refuses as an invalid address.
-            .map(|g| (g.join.map_or(g.address, |a| a.to_string()), true)),
+            .map(|g| (g.join.map_or(g.address, |a| a.to_string()), true, None)),
     }
 }
 
@@ -1045,6 +1084,7 @@ impl Screen {
         batch: &mut HudBatch,
         caret: &mut crate::ui::Caret,
         focused_at: Instant,
+        cursor: (f32, f32),
         label: &str,
         value: &str,
         id: crate::clipboard::FieldId,
@@ -1061,13 +1101,15 @@ impl Screen {
             rgba(160, 160, 160, 255),
             true,
         );
-        caret.draw(
+        let hovered = crate::ui::hovered(cursor, x, box_y, 200.0, 20.0);
+        caret.draw_hovered(
             batch,
             atlas,
             (id, value, max),
             [x, box_y, 200.0, 20.0],
             focused,
             focused_at,
+            hovered,
         );
         // The box's message is its label.
         crate::widgets::name_last_edit_box(|| label.to_owned());
@@ -1540,6 +1582,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("manageServer.enterName", "Server Name"),
                     name,
                     SERVER_NAME,
@@ -1552,6 +1595,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("manageServer.enterIp", "Server Address"),
                     address,
                     SERVER_ADDRESS,
@@ -1574,6 +1618,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("manageServer.enterIp", "Server Address"),
                     address,
                     SERVER_DIRECT,
@@ -1608,7 +1653,7 @@ impl Screen {
                     centered(batch, &line.plain(), top + 17.0 + i as f32 * 9.0, u32::MAX);
                 }
             }
-            Self::Page(form) => form.draw(atlas, batch, caret, focused_at),
+            Self::Page(form) => form.draw(atlas, batch, caret, focused_at, cursor),
             Self::Friend {
                 code, relay, focus, ..
             } => {
@@ -1623,6 +1668,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("horizon.multiplayer.invite_code", "Invite Code"),
                     code,
                     FRIEND_CODE,
@@ -1635,6 +1681,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("horizon.multiplayer.relay", "Relay (optional)"),
                     relay,
                     FRIEND_RELAY,
@@ -1668,7 +1715,11 @@ impl Screen {
                     centered(batch, line, l.message + i as f32 * 9.0, u32::MAX);
                 }
                 if let Some(r) = retry {
-                    let text = r.text(std::time::Instant::now());
+                    let now = std::time::Instant::now();
+                    let text = crate::lang::tr(
+                        horizon_hooks::Reconnect::TEXT_KEY,
+                        &[&r.seconds_left(now), &r.attempt, &r.attempts],
+                    );
                     centered(batch, &text, l.retry, rgba(170, 170, 170, 255));
                 }
             }
@@ -1694,6 +1745,7 @@ impl Screen {
             Self::Direct { address } if servers::is_valid_address(address) => Outcome::Connect {
                 address: direct_address(address),
                 lan: false,
+                server_name: None,
             },
             Self::List {
                 servers,
@@ -1701,7 +1753,11 @@ impl Screen {
                 lan,
                 ..
             } => match selected.and_then(|i| entry_address(servers, lan, i)) {
-                Some((address, lan)) => Outcome::Connect { address, lan },
+                Some((address, lan, server_name)) => Outcome::Connect {
+                    address,
+                    lan,
+                    server_name,
+                },
                 None => Outcome::None,
             },
             _ => Outcome::None,
@@ -1751,9 +1807,14 @@ impl Screen {
                 },
                 Some(40),
             ) => {
-                if let Some((address, lan)) = selected.and_then(|i| entry_address(servers, lan, i))
+                if let Some((address, lan, server_name)) =
+                    selected.and_then(|i| entry_address(servers, lan, i))
                 {
-                    return Outcome::Connect { address, lan };
+                    return Outcome::Connect {
+                        address,
+                        lan,
+                        server_name,
+                    };
                 }
             }
             (Self::List { .. }, Some(41)) => {
@@ -1855,6 +1916,7 @@ impl Screen {
                         return Outcome::Connect {
                             address: servers[k].ip.clone(),
                             lan: false,
+                            server_name: Some(servers[k].name.clone()),
                         };
                     }
                     let to = if k > 0 && over_top_left(rx, ry) {
@@ -1883,10 +1945,14 @@ impl Screen {
                     None => None,
                 };
                 if let Some(index) = index
-                    && let Some((address, lan)) = entry_address(servers, lan, index)
+                    && let Some((address, lan, server_name)) = entry_address(servers, lan, index)
                 {
                     if *selected == Some(index) {
-                        return Outcome::Connect { address, lan };
+                        return Outcome::Connect {
+                            address,
+                            lan,
+                            server_name,
+                        };
                     }
                     *selected = Some(index);
                     // The press that selects a saved server can drag it.
@@ -1995,6 +2061,7 @@ impl Screen {
                 return Outcome::Connect {
                     address,
                     lan: false,
+                    server_name: None,
                 };
             }
             (Self::Friend { code, relay, .. }, Some(56)) => {
@@ -2004,6 +2071,7 @@ impl Screen {
                     return Outcome::Connect {
                         address: format!("{}{code}", crate::net::FRIEND),
                         lan: false,
+                        server_name: None,
                     };
                 }
             }
@@ -2201,7 +2269,7 @@ impl Screen {
         }
     }
     /// Auto-reconnect's attempt, once its countdown is over.
-    pub fn due_retry(&mut self) -> Option<crate::reconnect::Retry> {
+    pub fn due_retry(&mut self) -> Option<horizon_hooks::Reconnect> {
         let Self::Disconnected { retry, .. } = self else {
             return None;
         };
@@ -2559,13 +2627,14 @@ mod tests {
             scroll: Default::default(),
             held: None,
         };
-        for (index, expected_lan) in [(0, false), (1, true)] {
+        for (index, expected_lan, expected_name) in [(0, false, Some("Saved")), (1, true, None)] {
             if let Screen::List { selected, .. } = &mut screen {
                 *selected = Some(index);
             }
             let Outcome::Connect {
                 address: actual,
                 lan,
+                server_name,
             } = click(
                 &mut screen,
                 Some(40),
@@ -2579,6 +2648,7 @@ mod tests {
             };
             assert_eq!(actual, address);
             assert_eq!(lan, expected_lan);
+            assert_eq!(server_name.as_deref(), expected_name);
         }
         let direct = Screen::Direct {
             address: address.into(),
@@ -2872,6 +2942,70 @@ mod tests {
         out
     }
 
+    /// `ServerList.saveSingleServer`: only the joined row's entry (first by
+    /// name and address, else a hidden one by address) takes the joined
+    /// server's icon; a packet icon validation refuses (which `Optional.map`
+    /// turns into no icon at all) and a packet with no icon both leave the
+    /// stored one.
+    #[test]
+    fn a_joined_servers_icon_replaces_only_its_entrys_icon() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-mp-server-data-{}", std::process::id()));
+        let saves = dir.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let file = servers_file(&saves);
+        let shown = vec![
+            ServerEntry {
+                icon: Some("first".into()),
+                ..ServerEntry::new("First", "example.org")
+            },
+            ServerEntry {
+                icon: Some("second".into()),
+                ..ServerEntry::new("Second", "example.org")
+            },
+        ];
+        let hidden = vec![ServerEntry {
+            icon: Some("hidden".into()),
+            ..ServerEntry::new("Minecraft Server", "direct.example")
+        }];
+        servers::save_all(&file, &shown, &hidden).unwrap();
+        let icon = png(64);
+        save_server_icon(&saves, "example.org", Some("Second"), Some(&icon));
+        let (shown, hidden) = servers::load_all(&file);
+        let encoded = crate::lan::base64(&icon);
+        assert_eq!(shown[0].icon.as_deref(), Some("first"));
+        assert_eq!(shown[1].icon.as_deref(), Some(encoded.as_str()));
+        assert_eq!(hidden[0].icon.as_deref(), Some("hidden"));
+
+        // No icon in the packet: nothing changes. An icon validation
+        // refuses: `validateIcon` returns null and `Optional.map` yields no
+        // icon, so the stored one stays too.
+        save_server_icon(&saves, "example.org", Some("Second"), None);
+        let (shown, _) = servers::load_all(&file);
+        assert_eq!(shown[1].icon.as_deref(), Some(encoded.as_str()));
+        save_server_icon(&saves, "example.org", Some("Second"), Some(b"not a png"));
+        let (shown, _) = servers::load_all(&file);
+        assert_eq!(shown[1].icon.as_deref(), Some(encoded.as_str()));
+
+        // A named lookup matches the hidden entry by name and address
+        // too: a hidden entry with only the address matching is not the
+        // joined row, so its icon stays.
+        save_server_icon(
+            &saves,
+            "direct.example",
+            Some("Not Minecraft Server"),
+            Some(&icon),
+        );
+        let (_, hidden) = servers::load_all(&file);
+        assert_eq!(hidden[0].icon.as_deref(), Some("hidden"));
+
+        // A direct join (no row name) reaches the hidden entry by address.
+        save_server_icon(&saves, "direct.example", None, Some(&icon));
+        let (_, hidden) = servers::load_all(&file);
+        assert_eq!(hidden[0].icon.as_deref(), Some(encoded.as_str()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `ServerData.validateIcon`: a PNG up to 1024x1024 is kept for
     /// servers.dat, though only a 64x64 one is drawn.
     #[test]
@@ -2965,7 +3099,7 @@ mod tests {
         let size = (427.0, 240.0);
         assert!(screen.arrow(false, false, size, &saves));
         match screen.confirm() {
-            Outcome::Connect { address, lan } => {
+            Outcome::Connect { address, lan, .. } => {
                 assert_eq!(address, "127.0.0.1:2");
                 assert!(!lan);
             }
@@ -2974,7 +3108,7 @@ mod tests {
         // Down picks the next server, and Enter joins that one.
         assert!(screen.arrow(false, false, size, &saves));
         match screen.confirm() {
-            Outcome::Connect { address, lan } => {
+            Outcome::Connect { address, lan, .. } => {
                 assert_eq!(address, "127.0.0.1:3");
                 assert!(!lan);
             }
@@ -3113,7 +3247,7 @@ mod tests {
             size,
             &saves,
         ) {
-            Outcome::Connect { address, lan } => {
+            Outcome::Connect { address, lan, .. } => {
                 assert_eq!(address, list[2].ip);
                 assert!(!lan);
             }
