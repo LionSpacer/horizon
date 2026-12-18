@@ -1532,7 +1532,7 @@ pub trait EntitiesBackendMut {
     /// every tick), for every kind whose pose follows from its state (a camel's sitting, a
     /// villager's sleeping) and for a stale handle.
     #[access(WorldOnly)]
-    fn entity_set_pose(&mut self, entity: EntityRef, pose: Pose) -> bool;
+    fn entity_set_mob_pose(&mut self, entity: EntityRef, pose: Pose) -> bool;
     /// Side: server.
     /// Sets one of the flags a mob keeps only in its synched data (see [`SynchedState`]), the
     /// value its clients animate from. `on` turns it on or off. False when the entity is not

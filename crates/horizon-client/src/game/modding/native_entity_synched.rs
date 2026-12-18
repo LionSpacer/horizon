@@ -1,5 +1,5 @@
 //! A mod setting what a mob keeps in its own fields and synched data: its pose
-//! (`entity_set_pose`, read back by `entity_pose`) and the flags of a fox, panda, allay, vex and
+//! (`entity_set_mob_pose`, read back by `entity_pose`) and the flags of a fox, panda, allay, vex and
 //! polar bear (`entity_set_synched_state`). Both write the field the species' own AI writes, so
 //! its next tick and the clients' next sync read the new value.
 use super::{Game, commands::Target};
@@ -140,7 +140,7 @@ impl Game<'_> {
     /// `Entity.setPose` for a mod: taken by the mobs that keep their pose in a field of their own.
     /// False for a player, a mob whose pose follows from its state, any other kind and a stale
     /// handle.
-    pub(super) fn entity_set_pose(&mut self, entity: EntityRef, pose: Pose) -> bool {
+    pub(super) fn entity_set_mob_pose(&mut self, entity: EntityRef, pose: Pose) -> bool {
         // A goat's pose change can grow its box (landing from a long jump): the game's own handler moves it to
         // a free spot, which needs the world.
         if let Some(Target::Mob(id)) = self.native_entity_target(entity)
@@ -236,13 +236,13 @@ mod tests {
     #[ignore = "daily"]
     fn a_warden_takes_a_pose_and_a_zombie_refuses_one() {
         with_mob("minecraft:warden", |game, warden| {
-            assert!(game.entity_set_pose(warden, Pose::Roaring));
+            assert!(game.entity_set_mob_pose(warden, Pose::Roaring));
             assert_eq!(game.entity_pose(warden), Some("roaring"));
-            assert!(game.entity_set_pose(warden, Pose::Standing));
+            assert!(game.entity_set_mob_pose(warden, Pose::Standing));
             assert_eq!(game.entity_pose(warden), Some("standing"));
         });
         with_mob("minecraft:zombie", |game, zombie| {
-            assert!(!game.entity_set_pose(zombie, Pose::Sitting));
+            assert!(!game.entity_set_mob_pose(zombie, Pose::Sitting));
             assert_eq!(game.entity_pose(zombie), Some("standing"));
         });
     }
