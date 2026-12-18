@@ -281,6 +281,17 @@ pub mod entity_pixel_test;
 mod fluid;
 mod prepared_model;
 #[cfg(feature = "test-support")]
+thread_local! {
+    static FAIL_CLASSIC_PACK_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the next classic pack build on this thread fail to start.
+#[cfg(feature = "test-support")]
+pub fn fail_next_classic_pack_thread() {
+    FAIL_CLASSIC_PACK_THREAD.with(|flag| flag.set(true));
+}
+
+#[cfg(feature = "test-support")]
 pub use prepared_model::fail_next_prepared_upload;
 pub use prepared_model::{
     PreparedInstanceBuilder, PreparedModelDraw, PreparedModelInstance, PreparedModelVertex,
@@ -1412,6 +1423,13 @@ impl ShrinkGate {
         left == COMPACT_BUDGET && self.0.is_none_or(|at| now >= at)
     }
 }
+
+/// Vanilla's `GlobalSettingsUniform.update` uses signed remainder. GUI packs
+/// such as GameUI encode screen state in negative `GameTime` values.
+pub fn shader_game_time(game_time: i64, partial: f32) -> f32 {
+    ((game_time % 24_000) as f32 + partial) / 24_000.0
+}
+
 pub struct Frame<'a> {
     pub camera: DVec3,
     pub yaw: f32,
@@ -8605,7 +8623,15 @@ impl Renderer {
         };
         self.retire_pack_loading();
         // wgpu validates each of the pack's modules again, and runs its backend, on this thread.
-        let thread = horizon_shaders::spawn_on_glsl_stack("Shader pack", build);
+        #[cfg(feature = "test-support")]
+        let fail = FAIL_CLASSIC_PACK_THREAD.with(|flag| flag.replace(false));
+        #[cfg(not(feature = "test-support"))]
+        let fail = false;
+        let thread = if fail {
+            Err(std::io::Error::other("injected shader pack thread failure"))
+        } else {
+            horizon_shaders::spawn_on_glsl_stack("Shader pack", build)
+        };
         match thread {
             Ok(thread) => {
                 // The last pack doesn't draw this dimension meanwhile.
@@ -8660,6 +8686,10 @@ impl Renderer {
     /// background.
     pub fn shader_pack_loading(&self) -> bool {
         self.pack_loading.is_some() || self.native_pack_loader.is_loading()
+    }
+    /// Whether the classic shader pack has a running build.
+    pub fn classic_shader_pack_loading(&self) -> bool {
+        self.pack_loading.is_some()
     }
     /// Whether a Horizon native shader pack is still building in the background
     /// (`load_native_shader_pack`).
@@ -20379,5 +20409,33 @@ mod pack_loading_tests {
             }
         }
         assert!(retired.handles.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod shader_game_time_tests {
+    use super::shader_game_time;
+
+    /// Java's `%` keeps the sign: a positive game time wraps to a day, a negative one stays
+    /// negative, partial tick included.
+    #[test]
+    fn game_time_keeps_its_sign_as_javas_remainder_does() {
+        assert_eq!(shader_game_time(30_000, 0.5), 6_000.5 / 24_000.0);
+        assert_eq!(shader_game_time(0, 0.0), 0.0);
+        assert_eq!(shader_game_time(-750, 0.0), -750.0 / 24_000.0);
+        assert_eq!(shader_game_time(-24_001, 0.0), -1.0 / 24_000.0);
+        assert_eq!(shader_game_time(-24_001, 0.5), -0.5 / 24_000.0);
+    }
+
+    /// A GUI pack that reads its screen state from a negative GameTime (GameUI's Hexo shaders:
+    /// `floor(-GameTime * 24000 / 375)`) reads what the server set: game time -6100 is state 16,
+    /// whose flag 8 hides the container's background.
+    #[test]
+    fn a_gui_pack_reads_the_state_a_negative_game_time_carries() {
+        let game_time = shader_game_time(-6_100, 0.0);
+        assert!(game_time < 0.0);
+        let state = (-game_time * 24_000.0 / 375.0).floor() as i32;
+        assert_eq!(state, 16);
+        assert_ne!((state >> 1) & 8, 0);
     }
 }
