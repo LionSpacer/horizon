@@ -588,14 +588,18 @@ impl Component {
                 {
                     // A pre-1.21.5 client also reads the occupants' text as JSON strings: convert
                     // first (the pinned type VarInts are still there), then leave those VarInts out.
-                    let converted = v1_21_5::write(kind, bytes).unwrap_or_else(|| bytes.to_vec());
+                    let named = with_type_names(kind, bytes);
+                    let source = named.as_deref().unwrap_or(bytes);
+                    let converted = v1_21_5::write(kind, source).unwrap_or_else(|| source.to_vec());
                     write_untyped_bees(&converted).ok()
                 } else if kind == component::ENTITY_DATA || kind == component::BLOCK_ENTITY_DATA {
                     // The type is renumbered (and the pre-1.21.5 text converted) first; before 1.21.9 the
                     // client reads no type at all, so a type its registry lacks is no reason to keep it.
-                    match v1_21_5::write(kind, bytes) {
+                    let named = with_type_names(kind, bytes);
+                    let source = named.as_deref().unwrap_or(bytes);
+                    match v1_21_5::write(kind, source) {
                         Some(converted) => typed_entity_data_down(&converted),
-                        None => typed_entity_data_down(bytes)
+                        None => typed_entity_data_down(source)
                             .filter(|_| ids::quirks_written().bees_without_entity_type),
                     }
                 } else if kind == component::DAMAGE_RESISTANT && bare_tag_resistance_down() {
@@ -945,6 +949,50 @@ fn read_untyped_bees(r: &mut Reader) -> Result<Vec<u8>> {
         w.varint(r.varint()?);
     }
     Ok(w.data)
+}
+
+/// A pinned `entity_data`, `block_entity_data` or `bees` value with the name of each entity or block entity type put into
+/// its compound as `id`, which is how a client before 1.21.9 reads them (`CustomData`: the compound's `id` is the type).
+/// The type VarInts stay, for [`v1_21_5::write`] to renumber and for [`typed_entity_data_down`] and
+/// [`write_untyped_bees`] to drop. A compound that already has an `id` keeps it. `None` for a client that reads the
+/// type as a VarInt, for bytes that are not that layout and for a type without a name: the value then goes as it is.
+fn with_type_names(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
+    use crate::adapter::pinned_ids::{block_entity_type, entity_type};
+    if !ids::quirks_written().bees_without_entity_type {
+        return None;
+    }
+    let names = if kind == component::BLOCK_ENTITY_DATA {
+        block_entity_type::NAMES
+    } else {
+        entity_type::NAMES
+    };
+    let mut r = Reader::new(bytes);
+    let mut w = Writer::new();
+    let bees = kind == component::BEES;
+    let count = if bees { r.count(65536).ok()? } else { 1 };
+    if bees {
+        w.varint(count as i32);
+    }
+    for _ in 0..count {
+        let id = r.varint().ok()?;
+        w.varint(id);
+        let mut tag = r.nbt().ok()?;
+        if tag.get("id").is_none()
+            && let Tag::Compound(map) = &mut tag
+        {
+            let name = names.get(usize::try_from(id).ok()?)?;
+            map.insert(
+                horizon_core::nbt::JavaString::from("id"),
+                Tag::String(horizon_core::nbt::JavaString::from(*name)),
+            );
+        }
+        w.nbt(&tag);
+        if bees {
+            w.varint(r.varint().ok()?);
+            w.varint(r.varint().ok()?);
+        }
+    }
+    (r.remaining() == 0).then_some(w.data)
 }
 
 /// Bees for a client before 1.21.9: each occupant's entity type VarInt is left out, its entity data (a
@@ -3916,13 +3964,23 @@ mod tests {
         let mut w = Writer::new();
         pinned.write(component::BEES, &mut w);
         assert_eq!(w.data, [2, 5, 0x0a, 0, 100, 10, 1, 0x0a, 0, 0, 0]);
-        // 1.21.8 holds CustomData: the entity type is not there.
+        // 1.21.8 holds CustomData: the entity type is not there, it is the compound's `id`.
         let mut w = Writer::new();
         {
             let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
             pinned.write(component::BEES, &mut w);
         }
-        assert_eq!(w.data, [2, 0x0a, 0, 100, 10, 0x0a, 0, 0, 0]);
+        let mut r = Reader::new(&w.data);
+        assert_eq!(r.count(65536).unwrap(), 2);
+        for (name, ticks) in [("armor_stand", (100, 10)), ("acacia_chest_boat", (0, 0))] {
+            let occupant = r.nbt().unwrap();
+            assert_eq!(
+                occupant.get("id"),
+                Some(&Tag::String(format!("minecraft:{name}").as_str().into()))
+            );
+            assert_eq!((r.varint().unwrap(), r.varint().unwrap()), ticks);
+        }
+        assert_eq!(r.remaining(), 0);
         // 1.21.10 holds TypedEntityData: the type stays.
         let mut w = Writer::new();
         {
@@ -3955,13 +4013,38 @@ mod tests {
         let mut w = Writer::new();
         pinned.write(component::ENTITY_DATA, &mut w);
         assert_eq!(w.data, [0x65, 0x0a, 0]);
-        // 1.21.8 holds CustomData: the type id is not there.
+        // 1.21.8 holds CustomData: the type id is not there, it is the compound's `id`.
         let mut w = Writer::new();
         {
             let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
             pinned.write(component::ENTITY_DATA, &mut w);
         }
-        assert_eq!(w.data, [0x0a, 0]);
+        let tag = Reader::new(&w.data).nbt().unwrap();
+        assert_eq!(tag.get("id"), Some(&Tag::String("minecraft:pig".into())));
+        // A compound that names its own `id` keeps it, and a block entity's type is named from its own registry.
+        let mut named = Writer::new();
+        named.varint(0x65);
+        named.nbt(&Tag::compound([(
+            "id",
+            Tag::String("minecraft:cow".into()),
+        )]));
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            Component::Raw(named.data).write(component::ENTITY_DATA, &mut w);
+        }
+        let tag = Reader::new(&w.data).nbt().unwrap();
+        assert_eq!(tag.get("id"), Some(&Tag::String("minecraft:cow".into())));
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            Component::Raw(vec![0x21, 0x0a, 0]).write(component::BLOCK_ENTITY_DATA, &mut w);
+        }
+        let tag = Reader::new(&w.data).nbt().unwrap();
+        assert_eq!(
+            tag.get("id"),
+            Some(&Tag::String("minecraft:beehive".into()))
+        );
         // 1.21.10 holds TypedEntityData: the pig is 97 there.
         let mut w = Writer::new();
         {
