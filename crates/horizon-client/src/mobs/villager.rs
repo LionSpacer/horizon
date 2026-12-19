@@ -1599,6 +1599,7 @@ mod tests {
                 woods: Default::default(),
                 sign_texts: Default::default(),
                 experience: Default::default(),
+                contacts: Default::default(),
             };
             let data = crate::mobs::data::MobData::fallback(&facts);
             Self { facts, data }
@@ -1922,6 +1923,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),

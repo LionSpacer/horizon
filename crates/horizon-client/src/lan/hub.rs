@@ -1123,7 +1123,12 @@ impl Hub {
         let mut out: Vec<Vec<Guest>> = (0..regions).map(|_| Vec::new()).collect();
         let mut kept = Vec::with_capacity(self.guests.len());
         for g in self.guests.take_rows() {
-            match region_of(g.conn) {
+            // Virtual operators stay pinned to the server-thread hub so region splits never
+            // move or duplicate them across hubs.
+            match (!g.is_virtual_operator())
+                .then(|| region_of(g.conn))
+                .flatten()
+            {
                 Some(r) if r < regions => {
                     if g.placed && g.participates_online() && !self.lan.shared.roster_has(g.conn) {
                         self.publish_guest(&g);
@@ -1168,7 +1173,7 @@ impl Hub {
         let mut out = Vec::new();
         let mut kept = Vec::with_capacity(self.guests.len());
         for g in self.guests.take_rows() {
-            if conns.contains(&g.conn) {
+            if conns.contains(&g.conn) && !g.is_virtual_operator() {
                 out.push(g);
             } else {
                 kept.push(g);
@@ -1781,6 +1786,22 @@ impl Hub {
             .simulation_iter()
             .filter(|g| g.placed && g.participates_online())
     }
+    /// The active dedicated-server virtual operator guest, if spawned.
+    pub fn virtual_operator(&self) -> Option<&Guest> {
+        self.guests
+            .iter()
+            .find(|g| g.placed && g.is_virtual_operator())
+    }
+    /// A placed guest eligible to receive direct packets (online network player or active virtual
+    /// operator), matched by UUID. Never falls back to a virtual operator while a real network
+    /// player with the same UUID is connecting or present.
+    pub fn packet_recipient(&self, uuid: u128) -> Option<&Guest> {
+        if let Some(online) = self.guests.find_by_uuid(uuid, |g| g.participates_online()) {
+            return online.placed.then_some(online);
+        }
+        self.guests
+            .find_by_uuid(uuid, |g| g.placed && g.is_virtual_operator())
+    }
     /// [`Self::online_players`] whose name is `name` in any ASCII case, in the same order, from the guests' name
     /// index: a lookup by name (`PlayerList.getPlayerByName`) no longer visits every player.
     pub fn online_players_named(&self, name: &str) -> impl Iterator<Item = &Guest> {
@@ -1924,7 +1945,11 @@ impl Hub {
     pub fn send_low_disk_space_warning(&self) {
         let body =
             super::Body::shared(C::LowDiskSpaceWarning(horizon_protocol::packets::Empty).encode());
-        for g in self.guests.iter().filter(|g| g.placed && g.permission >= 3) {
+        for g in self
+            .guests
+            .iter()
+            .filter(|g| g.placed && g.participates_online() && g.permission >= 3)
+        {
             g.sender.send_many([body.clone()]);
         }
     }
@@ -1948,7 +1973,7 @@ impl Hub {
     pub fn system_message_to(&self, content: Tag, hears: impl Fn(&str) -> bool) {
         self.send_system(
             content,
-            |g| hears(&g.name),
+            |g| g.participates_online() && hears(&g.name),
             |e| e.info.name.as_deref().is_some_and(&hears),
         );
     }
@@ -1969,7 +1994,11 @@ impl Hub {
         if self.hidden.contains_key(&actor) {
             self.system_message_to_guests(
                 content,
-                |g| (g.uuid == actor || self.sees_from(g, actor)) && hears(&g.name),
+                |g| {
+                    g.participates_online()
+                        && (g.uuid == actor || self.sees_from(g, actor))
+                        && hears(&g.name)
+                },
                 |e| {
                     (e.uuid == actor || self.sees(e.permission, actor))
                         && e.info.name.as_deref().is_some_and(&hears)
@@ -1981,7 +2010,11 @@ impl Hub {
     }
     /// `ServerPlayer.sendSystemMessage` to the guest with `uuid`, in any dimension.
     pub fn system_message_to_player(&self, uuid: u128, content: Tag) {
-        self.send_system(content, |g| g.uuid == uuid, |e| e.uuid == uuid);
+        self.send_system(
+            content,
+            |g| g.receives_packets() && g.uuid == uuid,
+            |e| e.uuid == uuid,
+        );
     }
     /// `ServerPlayer.sendSystemMessage(Component, false)` to the placed guests `to` picks: not to one whose
     /// chat is hidden (`acceptsSystemMessages`: HIDDEN, 2, takes only an overlay). The players of the other hubs
@@ -3461,16 +3494,18 @@ impl Hub {
         let items: Vec<Option<ItemStack>> = (0..46).map(|s| self.guests[i].menu_slot(s)).collect();
         let net: Vec<_> = items.iter().map(|s| self.stack(s)).collect();
         let carried = self.guests[i].carried.clone();
-        let carried = self.stack(&carried);
+        let carried_net = self.stack(&carried);
         self.guests.update(i, |g| {
             g.menu_state = (g.menu_state + 1) & 0x7FFF;
             g.send(&C::ContainerSetContent(play::ContainerSetContent {
                 container: 0,
                 state: g.menu_state,
                 items: net,
-                carried,
+                carried: carried_net,
             }));
             g.menu_sent = items;
+            // `broadcastFullState` also tells the carried stack.
+            g.sent_carried = Some(carried);
             g.sent_selected = g.selected;
         })
     }
@@ -3586,7 +3621,37 @@ impl Hub {
                     .guests
                     .find_index_by_uuid(j.uuid, |g| !g.participates_online())
                 {
-                    let guest = self.guests.remove(i);
+                    let reason = if self.guests[i].is_virtual_operator() {
+                        let reason = format!(
+                            "displaced by joining player {} ({})",
+                            j.name,
+                            horizon_protocol::crypto::uuid_string(j.uuid)
+                        );
+                        log::warn!("[vop] despawned: {reason}");
+                        reason
+                    } else {
+                        String::new()
+                    };
+                    let guest = self.remove_guest(i, &reason);
+                    events.push(self.leave_event(guest));
+                }
+                // A joining real player whose username matches an active virtual operator
+                // (case-insensitively) also displaces the virtual operator cleanly so the real
+                // player is never kicked, hijacked, or shadowed by a duplicate name.
+                loop {
+                    let Some(i) = self.guests.name_indexes(&j.name).find(|&i| {
+                        let g = &self.guests[i];
+                        g.is_virtual_operator() && g.name.eq_ignore_ascii_case(&j.name)
+                    }) else {
+                        break;
+                    };
+                    let reason = format!(
+                        "displaced by joining player {} ({})",
+                        j.name,
+                        horizon_protocol::crypto::uuid_string(j.uuid)
+                    );
+                    log::warn!("[vop] despawned: {reason}");
+                    let guest = self.remove_guest(i, &reason);
                     events.push(self.leave_event(guest));
                 }
                 // An older participating guest with this profile does not
@@ -3979,6 +4044,12 @@ impl Hub {
         }
         if std::env::var_os("HORIZON_NET_DEBUG").is_some() {
             log::info!("[lan] {} left: {reason}", g.name);
+        }
+        // Hidden virtual operators were never announced to real players, never entered the
+        // roster, and never had an entity or anticheat record: do not broadcast PlayerInfoRemove,
+        // RemoveEntities, or "left the game" chat when they are kicked or displaced.
+        if g.is_virtual_operator() {
+            return g;
         }
         if let Some(ac) = self.anticheat.as_deref_mut() {
             // The same player already in again (a second login took over): it goes on with the
@@ -5792,6 +5863,9 @@ impl Hub {
                 g.menu_sent[slot] = now;
             });
         }
+        // broadcastChanges syncs the carried stack right after the slots
+        // (the inventory menu has no data slots after it).
+        self.sync_carried(i);
     }
     /// `ServerRecipeBook.sendInitialRecipeBook`: each book's open and
     /// filtering flags, then every known recipe.
@@ -6837,7 +6911,12 @@ impl Hub {
                 return;
             }
         };
-        let (wrongly, refusal, stands) = self.collide(i, to, ctx);
+        let super::hub::move_collision::MoveCheck {
+            wrongly,
+            refusal,
+            stands,
+            vertical_collision,
+        } = self.collide_move(i, to, ctx);
         // Walking and a displacement may not commute at a wall. An old-frame
         // report that cannot be rebased legally must not move the server body,
         // but a teleport for it would discard the client's newer prediction.
@@ -6930,6 +7009,7 @@ impl Hub {
             pitch,
             flags,
             stands,
+            vertical_collision,
             floating,
             hover_excused,
             glide_support,
@@ -7798,6 +7878,13 @@ impl Hub {
             g.client_is_floating = false;
             g.hover_excused = false;
             g.above_ground_ticks = 0;
+            // PlayerList.respawn builds a fresh ServerPlayer, whose collision flags start false.
+            g.horizontal_collision = false;
+            g.vertical_collision = false;
+            g.vertical_collision_below = false;
+            if let Some(m) = g.motion.as_deref_mut() {
+                m.collision = Default::default();
+            }
             // The client's new player uses nothing (ClientPacketListener.handleRespawn): a Riptide
             // charge, its launch and the use the hub heard were the dead one's.
             (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
@@ -7860,6 +7947,12 @@ impl Hub {
                 g.loading = true;
                 g.sent_health = None;
                 g.sent_effects.clear();
+                g.horizontal_collision = false;
+                g.vertical_collision = false;
+                g.vertical_collision_below = false;
+                if let Some(m) = g.motion.as_deref_mut() {
+                    m.collision = Default::default();
+                }
             }
             // The client's loading and chunk grace start with the Respawn,
             // not with a possibly long server-side spawn search.
